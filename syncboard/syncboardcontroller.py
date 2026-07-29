@@ -299,10 +299,11 @@ class SyncBoardController:
         while self._num_resend_attempts < self.MAX_RESEND_ATTEMPTS:
             with self._lock:
                 try:
-                    self.connection.send_command(command)  # TODO we may send a command twice here
-                    response = self.connection.read_response(wait_time=wait_time)
-                    if 'error' in response:  # these are syncboard errors
-                        LOGGER.error(response.rstrip('#%').lstrip('$error/'))
+                    responses = self.connection.send_command(command, wait_time=wait_time)
+                    response = responses[-1]
+                    for received_response in responses:
+                        if 'error' in received_response:  # these are syncboard errors
+                            LOGGER.error(received_response.rstrip('#%').lstrip('$error/'))
                     break  # exit while loop
                 except (TermiosError, serial.serialutil.SerialException, serial.SerialException, OSError) as e:
                     msg = f"SyncBoardController.send_command: received error: {e}"

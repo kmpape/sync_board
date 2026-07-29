@@ -2,7 +2,7 @@ import logging
 from contextlib import contextmanager
 import serial
 import time
-from typing import List, Union
+from typing import List
 from termios import error as TermiosError
 
 LOGGER = logging.getLogger(__name__)
@@ -58,13 +58,13 @@ class SerialConnection:
         LOGGER.debug(f"Sending data: {data}")
         self.connection.write(data)
 
-    def send_command(self, command: str) -> Union[None, List[str]]:
+    def send_command(self, command: str, wait_time: float = 0.05) -> List[str]:
         encoded_command = command.encode()
         self.send(encoded_command)
         if self.DEBUG_MODE:
             responses = self.read_responses(wait_time=10)
         else:
-            responses = self.read_responses(wait_time=0.05)
+            responses = self.read_responses(wait_time=max(0.05, wait_time))
 
         if not responses:
             msg = f"SyncBoardController.SerialConnection: syncboard did not respond on command {command}."
