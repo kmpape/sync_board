@@ -273,7 +273,9 @@ code in the same step. Notable behavioural changes:
 
 - Every command now succeeds or fails explicitly; Python raises on failure.
 - LED calibrations are stored in a new EEPROM layout — **recalibrate each
-  LED once after first flashing** (`sb.leds.calibrate(...)`).
+  LED once after first flashing** (`sb.leds.calibrate(...)`). Firmware 2.2.2
+  changed the layout again (it stores the measured full-scale current), so
+  calibrations from earlier builds load as uncalibrated.
 - The unimplemented filter-wheel/DMD/"other" flags of `setupImageSequence`
   and the GPIO PWM/analog modes were dropped.
 - The magnet enable/select GPIO lines are (re)configured by `setupMagnet`

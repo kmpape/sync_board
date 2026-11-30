@@ -246,9 +246,9 @@ void getSetup(int channel, float result[4]) {
     protocol::fault("LED %d has no level set; nothing meaningful to report", channel);
     return;
   }
-  result[1] = (cal.maxVCurrent - cal.turnOnVCurrent) * level / kCurrentGainVPerA;
+  result[1] = cal.fullScaleA * level;
   result[2] = (cal.maxVPower - cal.turnOnVPower) * level * 1000.0f;
-  result[3] = (cal.maxVCurrent - cal.turnOnVCurrent) / kCurrentGainVPerA;
+  result[3] = cal.fullScaleA;
 }
 
 void calibrate(int channel, float maxCurrentA) {
@@ -399,6 +399,7 @@ void calibrate(int channel, float maxCurrentA) {
   cal.turnOnVPower = turnOnVPower;
   cal.maxVPower = maxVPower;
   cal.zeroPower = zeroPower;
+  cal.fullScaleA = fullScaleA;
   calibration::storeLed(channel);
   protocol::logf("LED %d calibrated: level 1.0 measured %.3f A (max %.3f A)", channel,
                  (double)fullScaleA, (double)maxCurrentA);

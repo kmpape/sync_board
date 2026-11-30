@@ -17,8 +17,11 @@ struct LedCal {
   float turnOnVPower;     // as above, optical-power mode
   float maxVPower;
   float zeroPower;
+  float fullScaleA;       // current measured at maxVCurrent (level 1.0)
 
-  bool validCurrent() const { return turnOnVCurrent != 0.0f && maxVCurrent != 0.0f; }
+  bool validCurrent() const {
+    return turnOnVCurrent != 0.0f && maxVCurrent != 0.0f && fullScaleA > 0.0f;
+  }
   bool validPower() const { return turnOnVPower != 0.0f && maxVPower != 0.0f; }
 };
 

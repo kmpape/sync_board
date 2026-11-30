@@ -7,7 +7,8 @@
 namespace calibration {
 namespace {
 
-constexpr uint32_t kMagic = 0x53424332;  // "SBC2"
+// Bumped whenever LedCal changes, so older layouts load as uncalibrated.
+constexpr uint32_t kMagic = 0x53424333;  // "SBC3"
 constexpr int kHeaderAddr = 0;
 constexpr int kLedBaseAddr = 4;
 constexpr int kNumLedChannels = 8;
