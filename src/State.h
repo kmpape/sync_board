@@ -13,4 +13,4 @@ extern bool gLedAttached;
 extern bool gMagnetAttached;
 extern bool gScreenerAttached;
 
-constexpr const char* kFirmwareVersion = "2.2.0";
+constexpr const char* kFirmwareVersion = "2.2.1";

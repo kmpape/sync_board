@@ -319,8 +319,11 @@ void calibrate(int channel, float maxCurrentA) {
   float turnOnVPower = (zeroPower - intercept) / slope;
 
   // ---- Phase 2: ramp to the max allowed current ---------------------------
-  startV = turnOnVCurrent + 0.03f;  // clear of the turn-on knee
-  endV = turnOnVCurrent + maxCurrentA * kMaxCurrentUsed * kCurrentGainVPerA;
+  // Start clear of the turn-on knee (0.2 A), but always below the requested
+  // max: a start above it would ramp downward and overshoot that max.
+  const float spanV = maxCurrentA * kMaxCurrentUsed * kCurrentGainVPerA;
+  startV = turnOnVCurrent + fminf(0.03f, 0.5f * spanV);
+  endV = turnOnVCurrent + spanV;
 
   float measPowerMax = 0.0f;
   for (int i = 0; i < kNumPoints; i++) {
@@ -334,29 +337,48 @@ void calibrate(int channel, float maxCurrentA) {
     switchRaw(channel, false);
   }
 
-  // Under current feedback the readback tracks the setpoint, so a reading
-  // collapsing below the ramp start means the hardware over-current
-  // protection cut the channel off.
+  // Under current feedback the readback rises above zero by as much as the
+  // setpoint rises above turn-on, so a reading collapsing below half of that
+  // means the hardware over-current protection cut the channel off.
   int limitIndex = -1;
   for (int i = 2; i < kNumPoints; i++) {
-    if (measCurrent[i] < startV) {
+    const float v = startV + (endV - startV) * i / (kNumPoints - 1);
+    if (measCurrent[i] < zeroCurrent + 0.5f * (v - turnOnVCurrent)) {
       limitIndex = i;
       break;
     }
   }
 
-  int lastGood = kNumPoints - 1;
-  if (limitIndex >= 0) {
-    lastGood = limitIndex - 1;
-    if (limitIndex < kNumPoints - 2) {
-      const float vTrip = startV + (endV - startV) * limitIndex / (kNumPoints - 1);
-      protocol::logf(
-          "WARNING: LED %d tripped its hardware over-current protection near %.3f A; "
-          "calibration truncated there. Lower maxCurrent or change the limiter resistors.",
-          channel, (double)((vTrip - turnOnVCurrent) / kCurrentGainVPerA));
-    }
+  const int endIndex = limitIndex >= 0 ? limitIndex : kNumPoints;
+  if (limitIndex >= 0 && limitIndex < kNumPoints - 2) {
+    const float vTrip = startV + (endV - startV) * limitIndex / (kNumPoints - 1);
+    protocol::logf(
+        "WARNING: LED %d tripped its hardware over-current protection near %.3f A; "
+        "calibration truncated there. Lower maxCurrent or change the limiter resistors.",
+        channel, (double)((vTrip - turnOnVCurrent) / kCurrentGainVPerA));
   }
-  float maxVCurrent = measCurrent[lastGood];
+
+  // Level 1.0 is the highest point whose measured current is within the
+  // target. The ADC and DAC disagree by a few mV, so the target is judged on
+  // the measured current, and the point's DAC setpoint is stored, so that
+  // setLevel(1.0) reproduces that current exactly.
+  const float targetA = maxCurrentA * kMaxCurrentUsed;
+  int lastGood = -1;
+  for (int i = 0; i < endIndex; i++) {
+    if ((measCurrent[i] - zeroCurrent) / kCurrentGainVPerA <= targetA) lastGood = i;
+  }
+  const float fullScaleA =
+      lastGood >= 0 ? (measCurrent[lastGood] - zeroCurrent) / kCurrentGainVPerA : 0.0f;
+  if (!(fullScaleA > 0.0f)) {
+    switchRaw(channel, false);
+    setRawVolts(channel, 0.0f);
+    protocol::fault(
+        "LED %d calibration failed: no sweep point measured between 0 and %.3f A; "
+        "previous calibration kept",
+        channel, (double)targetA);
+    return;
+  }
+  float maxVCurrent = startV + (endV - startV) * lastGood / (kNumPoints - 1);
   float maxVPower = measPower[lastGood];
 
   if (measPowerMax < 0.32f) {
@@ -378,6 +400,8 @@ void calibrate(int channel, float maxCurrentA) {
   cal.maxVPower = maxVPower;
   cal.zeroPower = zeroPower;
   calibration::storeLed(channel);
+  protocol::logf("LED %d calibrated: level 1.0 measured %.3f A (max %.3f A)", channel,
+                 (double)fullScaleA, (double)maxCurrentA);
 
   levelSet[channel - 1] = 0.0f;
   setRawVolts(channel, 0.0f);
