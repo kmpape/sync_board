@@ -200,15 +200,6 @@ bool setupAdc() {
   return true;
 }
 
-// Waits ms with the heartbeat kept going: the main loop stops toggling it
-// while a command blocks, and a chopped RTD reading blocks over a second.
-void wait(uint32_t ms) {
-  const uint32_t start = millis();
-  while (millis() - start + 20 <= ms) io::heartbeatPulse(10);
-  const uint32_t spent = millis() - start;
-  if (spent < ms) delay(ms - spent);
-}
-
 // Sets up the conversions that follow. rtd selects the RTD settings (global
 // chop, 16 ms delay) and turns IDAC1 on at 500 uA into AIN10, left on until
 // excitationOff. Faults and returns false if the ADC has reset since setup
@@ -245,10 +236,12 @@ void excitationOff() {
   chips::ads124s08WriteRegs(kRegIdacMag, idacOff, 2);
 }
 
-// One single-shot conversion with the settings from configure.
+// One single-shot conversion with the settings from configure; 0, with the
+// fault recorded, if the host goes while it waits (a chopped RTD reading
+// blocks over a second, the heartbeat kept going).
 int32_t convert(uint32_t waitMs) {
   chips::ads124s08Start();
-  wait(waitMs);
+  if (!io::waitServiced(waitMs)) return 0;
   return chips::ads124s08ReadData();
 }
 
@@ -265,7 +258,10 @@ float rtdOhms(int channel, int count, bool firstHigh) {
   if (!muxes.ok()) return 0.0f;
   selectRtd(channel, firstHigh);
   if (!configure(kRtdAinP, kRtdAinN, Ref::kRtd, kRtdGain, true)) return 0.0f;
-  wait(kRtdSettleMs);
+  if (!io::waitServiced(kRtdSettleMs)) {
+    excitationOff();
+    return 0.0f;
+  }
   float sum = 0.0f;
   for (int i = 0; i < count; i++) {
     const bool polarityHigh = (i % 2 == 0) == firstHigh;
@@ -273,6 +269,10 @@ float rtdOhms(int channel, int count, bool firstHigh) {
     // covers the settling.
     if (i > 0) writeLevel(kPwmRtdPolarity, polarityHigh);
     const int32_t code = convert(kRtdConversionWaitMs);
+    if (protocol::faultPending()) {  // aborted
+      excitationOff();
+      return 0.0f;
+    }
     if (code >= kCodeMax || code <= kCodeMin) {
       excitationOff();
       protocol::fault("RTD channel %d over range (open, or not connected?)", channel);
@@ -319,9 +319,9 @@ void setup() {
 
   // The ADS124S08's analog supply is the board's 5 V rail, which only comes
   // up with the heartbeat; let it settle before resetting the chip.
-  wait(100);
+  if (!io::waitServiced(100)) return;
   adcPresent = setupAdc();
-  if (adcPresent) wait(60);
+  if (adcPresent && !io::waitServiced(60)) return;
   chipsReady = true;
 }
 
@@ -365,13 +365,13 @@ PoweredRail::PoweredRail(Enable rail, uint32_t settleMs) {
   channel_ = enableChannel(rail);
   previousDuty_ = pwmDuty[channel_];
   if (previousDuty_ < 1.0f) writeLevel(channel_, true);
+  restore_ = true;
   const uint32_t onForMs = millis() - pwmOnSinceMs[channel_];
-  if (onForMs < settleMs) wait(settleMs - onForMs);
-  ok_ = true;
+  ok_ = onForMs >= settleMs || io::waitServiced(settleMs - onForMs);
 }
 
 PoweredRail::~PoweredRail() {
-  if (ok_ && previousDuty_ < 1.0f) writePwm(channel_, previousDuty_);
+  if (restore_ && previousDuty_ < 1.0f) writePwm(channel_, previousDuty_);
 }
 
 void setPwm(int channel, float duty) {

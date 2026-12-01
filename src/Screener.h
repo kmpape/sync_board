@@ -76,8 +76,9 @@ void setPwm(int channel, float duty);
 // switch them on only while they need them: the constructor switches the
 // rail on if it is off and waits until it has been on for settleMs, and the
 // destructor puts it back as it was. A rail held on with setEnable stays on,
-// and only waits out what is left of settleMs. ok() is false after a fault
-// (board not set up, or no PCA9685), and the rail is left alone.
+// and only waits out what is left of settleMs. ok() is false after a fault:
+// board not set up or no PCA9685 (the rail is left alone), or the host gone
+// while it settled (the destructor still puts the rail back).
 class PoweredRail {
  public:
   PoweredRail(Enable rail, uint32_t settleMs);
@@ -89,6 +90,7 @@ class PoweredRail {
  private:
   int channel_ = 0;
   float previousDuty_ = 0.0f;
+  bool restore_ = false;
   bool ok_ = false;
 };
 

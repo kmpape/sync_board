@@ -60,6 +60,15 @@ If R4-3 is still empty, the Teensy runs off USB and there's no conflict
 (board 5 V and USB VBUS are separated by the empty R4-3), so an ordinary
 cable is fine for bench work.
 
+With R4-3 bridged, unplugging USB no longer power-cycles the Teensy, so it
+is no way to turn the board off. It isn't needed: the firmware turns itself
+off when the program using it exits or dies, 5 s after it stops sending
+requests (a frozen program, or a pulled cable), and when a hold expires
+(with the cable pulled while a program had the port, one lease after the
+hold expires; README, "The board turns itself off when its host goes"). To check or
+force it from a shell, use `python -m syncboard status` or `python -m
+syncboard off`.
+
 ## 2. Smoke test
 
 Connect USB, flash, and run the first section:

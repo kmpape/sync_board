@@ -51,4 +51,9 @@ void configure(bool activate);
 // operation (calibration sweep, bring-up) stops the main-loop heartbeat.
 void heartbeatPulse(int delayMs);
 
+// Waits ms with the heartbeat kept going: the main loop stops toggling it
+// while a command blocks. Returns false early, with the fault recorded, if
+// the host that sent the command has gone (host::abortRequested).
+bool waitServiced(uint32_t ms);
+
 }  // namespace io

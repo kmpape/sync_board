@@ -9,11 +9,15 @@ Every message is one ASCII line. Fields are ``/``-separated::
 
 ``tag`` is a positive integer chosen by the host and echoed by the firmware,
 so replies are unambiguously matched to requests even after a timeout.
+
+A session starts with ``hello`` (see :class:`Hello`), and the board only
+stays enabled while its host is there: src/Host.h has the rules.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import IntEnum
 
 
 class SyncBoardError(Exception):
@@ -39,6 +43,148 @@ class CommandError(SyncBoardError):
         super().__init__(f"{command}: {message}")
         self.command = command
         self.message = message
+
+
+class BoardDisabled(CommandError):
+    """The command needs an enabled system. The message says why it is off,
+    e.g. the board turned itself off because its lease expired."""
+
+
+class Aborted(CommandError):
+    """The firmware abandoned a long command because the host that sent it
+    went away (only seen by a host that reopened the port meanwhile)."""
+
+
+class LinkError(SyncBoardError, ConnectionError):
+    """The serial link failed (USB reset, cable pulled, port closed). Call
+    ``reconnect()`` (the keepalive tries once by itself). Unless it was held,
+    the board turned itself off when the link went: initialise it again."""
+
+
+class PortBusy(LinkError):
+    """Another process, or another connection in this one, has the port."""
+
+    def __init__(self, message: str, holders: list[tuple[int, str]] = ()):
+        super().__init__(message)
+        #: (pid, command line) of each process with the port open.
+        self.holders = list(holders)
+
+
+class FirmwareTooOld(SyncBoardError):
+    """The firmware predates this client (no hello); reflash it."""
+
+
+def command_error(command: str, message: str) -> CommandError:
+    """The CommandError subclass for an err reply's message."""
+    if message.startswith("system is disabled"):
+        return BoardDisabled(command, message)
+    if message.startswith("aborted:"):
+        return Aborted(command, message)
+    return CommandError(command, message)
+
+
+#: The oldest firmware with the session protocol (hello, lease, hold).
+MIN_FIRMWARE = (2, 3, 0)
+
+
+class OffReason(IntEnum):
+    """Why the system last turned off (src/Host.h, Off)."""
+
+    NONE = 0          # not since boot
+    HOST = 1          # disable or resetConfig
+    LEASE = 2         # no request within the lease
+    PORT_CLOSED = 3   # the host closed the port, or died
+    TAKEOVER = 4      # a new session took the board over
+    IMAGING = 5       # image sequence timeout
+    HOLD_EXPIRED = 6  # a hold ran out
+
+    @classmethod
+    def _missing_(cls, value):
+        # A reason from newer firmware: keep the number.
+        if not isinstance(value, int):
+            return None
+        member = int.__new__(cls, value)
+        member._name_ = f"REASON_{value}"
+        member._value_ = value
+        return member
+
+    def describe(self) -> str:
+        return _OFF_TEXT.get(self, f"reason {int(self)}")
+
+
+_OFF_TEXT = {
+    OffReason.NONE: "not turned off since boot",
+    OffReason.HOST: "disabled by the host",
+    OffReason.LEASE: "its lease expired (no request in time)",
+    OffReason.PORT_CLOSED: "the host closed the port",
+    OffReason.TAKEOVER: "taken over by a new session",
+    OffReason.IMAGING: "the image sequence timed out",
+    OffReason.HOLD_EXPIRED: "its hold expired",
+}
+
+
+class PrevOwner(IntEnum):
+    """Who had the board enabled when a hello arrived."""
+
+    NONE = 0          # it was disabled
+    THIS_SESSION = 1  # this nonce: a resumed session
+    OTHER = 2         # another session, or a terminal
+
+
+def _int(fields: tuple[str, ...], i: int, default: int = 0) -> int:
+    return int(fields[i]) if i < len(fields) else default
+
+
+@dataclass(frozen=True)
+class Hello:
+    """The board's reply to hello: who it is and what it was doing."""
+
+    version: str
+    nonce: int
+    uptime_ms: int
+    enabled: bool          # after this hello (a takeover turns it off)
+    lease_ms: int
+    hold_left_ms: int
+    off_count: int         # off transitions since boot
+    last_off: OffReason
+    last_off_age_ms: int
+    prev_owner: PrevOwner
+    tx_dropped: int        # output lines dropped since boot (no reader)
+    rx_discarded: int      # partial request lines discarded since boot
+    rx_replayed: int = 0   # replayed requests dropped since boot
+
+    @classmethod
+    def from_fields(cls, fields: tuple[str, ...]) -> "Hello":
+        """Parses an ok reply's fields; extra trailing fields (newer
+        firmware) are ignored, missing ones default to 0."""
+        if len(fields) < 3 or fields[0] != "syncboard":
+            raise ProtocolError(f"not a SyncBoard hello reply: {fields}")
+        return cls(
+            version=fields[1],
+            nonce=int(fields[2]),
+            uptime_ms=_int(fields, 3),
+            enabled=_int(fields, 4) == 1,
+            lease_ms=_int(fields, 5),
+            hold_left_ms=_int(fields, 6),
+            off_count=_int(fields, 7),
+            last_off=OffReason(_int(fields, 8)),
+            last_off_age_ms=_int(fields, 9),
+            prev_owner=PrevOwner(_int(fields, 10)),
+            tx_dropped=_int(fields, 11),
+            rx_discarded=_int(fields, 12),
+            rx_replayed=_int(fields, 13),
+        )
+
+    @property
+    def version_tuple(self) -> tuple[int, ...]:
+        return parse_version(self.version)
+
+
+def parse_version(version: str) -> tuple[int, ...]:
+    try:
+        return tuple(int(part) for part in version.split("."))
+    except ValueError:
+        raise ProtocolError(f"unparseable firmware version {version!r}") from None
 
 
 @dataclass(frozen=True)

@@ -2,6 +2,7 @@
 
 #include "Calibration.h"
 #include "Chips.h"
+#include "Host.h"
 #include "Io.h"
 #include "LinearFit.h"
 #include "Pins.h"
@@ -264,6 +265,11 @@ void calibrate(int channel, float maxCurrentA) {
   float startV = 0.25f;
   float endV = 0.35f;
   for (int i = 0; i < kNumPoints; i++) {
+    if (host::abortRequested()) {
+      switchRaw(channel, false);
+      setRawVolts(channel, 0.0f);
+      return;  // previous calibration kept
+    }
     const float v = startV + (endV - startV) * i / (kNumPoints - 1);
     setRawVolts(channel, v);
     switchRaw(channel, true);
@@ -327,6 +333,11 @@ void calibrate(int channel, float maxCurrentA) {
 
   float measPowerMax = 0.0f;
   for (int i = 0; i < kNumPoints; i++) {
+    if (host::abortRequested()) {
+      switchRaw(channel, false);
+      setRawVolts(channel, 0.0f);
+      return;  // previous calibration kept
+    }
     const float v = startV + (endV - startV) * i / (kNumPoints - 1);
     setRawVolts(channel, v);
     switchRaw(channel, true);

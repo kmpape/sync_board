@@ -1,6 +1,7 @@
 #include "Magnet.h"
 
 #include "Chips.h"
+#include "Host.h"
 #include "Io.h"
 #include "LinearFit.h"
 #include "Pins.h"
@@ -79,11 +80,14 @@ bool calibrateOutput(int dacChannel, float& slope, float& interceptV) {
   constexpr float kEndV = 1.67f;
 
   setDac(dacChannel, kStartV);
-  delay(1000);  // let the coil current settle
+  // Let the coil current settle. On an abort (the host has gone) the caller
+  // turns the driver off.
+  if (!io::waitServiced(1000)) return false;
 
   float v[kCalPoints];
   float i[kCalPoints];
   for (int p = 0; p < kCalPoints; p++) {
+    if (host::abortRequested()) return false;
     v[p] = kStartV + (kEndV - kStartV) * p / (float)(kCalPoints - 1);
     setDac(dacChannel, v[p]);
     heartbeatWiggle();
@@ -196,11 +200,15 @@ void calibrateHall(int hallId) {
   selectOutput(true);
   enable(true);
   setCurrent(true, kStartA);
-  delay(1000);
+  bool aborted = !io::waitServiced(1000);
 
   float amps[kCalPoints];
   float mT[kCalPoints];
-  for (int p = 0; p < kCalPoints; p++) {
+  for (int p = 0; p < kCalPoints && !aborted; p++) {
+    if (host::abortRequested()) {
+      aborted = true;
+      break;
+    }
     amps[p] = kStartA + (kEndA - kStartA) * p / (float)(kCalPoints - 1);
     setCurrent(true, amps[p]);
     heartbeatWiggle();
@@ -210,6 +218,7 @@ void calibrateHall(int hallId) {
   }
   setCurrent(true, 0.0f);  // park at zero before disabling
   enable(false);
+  if (aborted) return;
 
   linearFit(amps, mT, 0, kCalPoints, hallSlope, hallIntercept);
   hallCalibrated = true;

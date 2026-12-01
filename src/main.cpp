@@ -10,6 +10,7 @@
 #include "Calibration.h"
 #include "Chips.h"
 #include "FieldSensor.h"
+#include "Host.h"
 #include "Imaging.h"
 #include "Io.h"
 #include "Leds.h"
@@ -34,7 +35,13 @@ constexpr uint32_t kHeartbeatPeriodMs = 100;
 
 bool requireEnabled() {
   if (!gSystemEnabled) {
-    fault("system is disabled; send 'enable' first");
+    char why[80];
+    host::describeLastOff(why, sizeof(why));
+    if (why[0] != '\0') {
+      fault("system is disabled (%s); send 'enable' first", why);
+    } else {
+      fault("system is disabled; send 'enable' first");
+    }
     return false;
   }
   return true;
@@ -66,6 +73,94 @@ bool requireScreener() {
   return true;
 }
 
+// ---- Host session (Host.h) ---------------------------------------------------
+
+bool validLease(int32_t ms) {
+  if (ms < (int32_t)host::kMinLeaseMs || ms > (int32_t)host::kMaxLeaseMs) {
+    fault("lease must be %lu..%lu ms", (unsigned long)host::kMinLeaseMs,
+          (unsigned long)host::kMaxLeaseMs);
+    return false;
+  }
+  return true;
+}
+
+// hello/<nonce>[/<lease_ms>[/<mode>]]: opens a session. Mode 0 takes over
+// (turning off a board another session left enabled), 1 adopts it, 2 only
+// observes. The reply reports what the board was doing before.
+void cmdHello() {
+  const char* nonce = protocol::argRaw(0);
+  const size_t len = nonce != nullptr ? strlen(nonce) : 0;
+  if (len == 0 || len > host::kMaxNonceLen || strspn(nonce, "0123456789") != len) {
+    fault("hello needs a nonce of 1..%u digits", (unsigned)host::kMaxNonceLen);
+    return;
+  }
+  const bool hasLease = protocol::argCount() > 1;
+  const int32_t lease = hasLease ? argInt(1) : 0;
+  const int32_t mode = protocol::argCount() > 2 ? argInt(2) : 0;
+  if (faultPending() || (hasLease && !validLease(lease))) return;
+  if (mode < 0 || mode > 2) {
+    fault("hello mode %ld not recognised (0 take over, 1 adopt, 2 observe)", (long)mode);
+    return;
+  }
+  const host::PrevOwner prev = host::hello(nonce, (uint32_t)lease, mode);
+  protocol::beginOk();
+  protocol::addStr("syncboard");
+  protocol::addStr(kFirmwareVersion);
+  protocol::addStr(nonce);
+  protocol::addUint(millis());
+  protocol::addInt(gSystemEnabled ? 1 : 0);
+  protocol::addUint(host::leaseMs());
+  protocol::addUint(host::holdLeftMs());
+  protocol::addUint(host::offCount());
+  protocol::addInt((int32_t)host::lastOff());
+  protocol::addUint(host::lastOffAgeMs());
+  protocol::addInt((int32_t)prev);
+  protocol::addUint(protocol::droppedLines());
+  protocol::addUint(protocol::discardedLines());
+  protocol::addUint(protocol::replayedLines());
+  protocol::endReply();
+}
+
+// Keepalive for an idle host: enabled, off count, last off reason.
+void cmdKa() {
+  protocol::beginOk();
+  protocol::addInt(gSystemEnabled ? 1 : 0);
+  protocol::addUint(host::offCount());
+  protocol::addInt((int32_t)host::lastOff());
+  protocol::endReply();
+}
+
+// lease[/<ms>]: how long the board stays enabled without a request.
+void cmdLease() {
+  if (protocol::argCount() > 0) {
+    const int32_t ms = argInt(0);
+    if (faultPending() || !validLease(ms)) return;
+    host::setLease((uint32_t)ms);
+  }
+  protocol::beginOk();
+  protocol::addUint(host::leaseMs());
+  protocol::endReply();
+}
+
+// hold/<ms>: stay enabled with no host for up to ms (0 releases).
+void cmdHold() {
+  const int32_t ms = argInt(0);
+  if (faultPending()) return;
+  if (ms != 0 && (ms < (int32_t)host::kMinHoldMs || ms > (int32_t)host::kMaxHoldMs)) {
+    fault("hold must be 0 (release) or %lu..%lu ms", (unsigned long)host::kMinHoldMs,
+          (unsigned long)host::kMaxHoldMs);
+    return;
+  }
+  if ((uint32_t)ms > host::kHoldWarnMs) {
+    protocol::logf("WARNING: hold of %.1f min: the board stays enabled with no host until it "
+                   "expires; is that really wanted? (hold/0 releases it)", ms / 60000.0);
+  }
+  host::setHold((uint32_t)ms);
+  protocol::beginOk();
+  protocol::addUint(host::holdLeftMs());
+  protocol::endReply();
+}
+
 // ---- System ----------------------------------------------------------------
 
 void cmdPing() {
@@ -83,6 +178,11 @@ void cmdStatus() {
   protocol::addInt(gMagnetAttached ? 1 : 0);
   protocol::addInt(imaging::syncMode());
   protocol::addInt(gScreenerAttached ? 1 : 0);
+  protocol::addUint(host::leaseMs());
+  protocol::addUint(host::holdLeftMs());
+  protocol::addUint(host::offCount());
+  protocol::addInt((int32_t)host::lastOff());
+  protocol::addUint(host::lastOffAgeMs());
   protocol::endReply();
 }
 
@@ -98,8 +198,16 @@ void cmdActivity() {
   protocol::endReply();
 }
 
-void cmdEnable() { system_::setEnabled(true); }
-void cmdDisable() { system_::setEnabled(false); }
+void cmdEnable() {
+  if (!host::enableAllowed()) return;
+  system_::setEnabled(true);
+  if (gSystemEnabled) host::claim();
+}
+
+void cmdDisable() {
+  host::setHold(0);
+  system_::setEnabled(false);
+}
 void cmdResetConfig() { system_::resetConfig(); }
 
 void cmdFactoryReset() {
@@ -604,9 +712,10 @@ void cmdStopSignal() {
   signals::stop(index);
 }
 
-// Note: streaming a full 2000-sample buffer blocks the loop (and any running
-// signals) for the duration of the USB transfer — normally a few ms, but
-// unbounded if the host stops reading. Prefer reading stopped signals.
+// Note: sending a full 2000-sample buffer (~18-28 kB, in 4 kB chunks) blocks
+// the loop (and any running signals) for the USB transfer, ~6 ms. A host
+// that stops reading holds it up for at most 50 ms; the reply is then cut
+// short. Prefer reading stopped signals.
 void cmdReadSignal() {
   const int index = argInt(0);
   if (faultPending() || !signals::validIndex(index)) return;
@@ -671,6 +780,10 @@ struct CommandEntry {
 };
 
 constexpr CommandEntry kCommands[] = {
+    {"ka", cmdKa},
+    {"hello", cmdHello},
+    {"lease", cmdLease},
+    {"hold", cmdHold},
     {"ping", cmdPing},
     {"status", cmdStatus},
     {"activity", cmdActivity},
@@ -734,12 +847,12 @@ constexpr CommandEntry kCommands[] = {
     {"startImaging", cmdStartImaging},
 };
 
-void dispatch() {
-  protocol::beginRequestCycle();
+void runCommand() {
   const char* name = protocol::command();
   for (const CommandEntry& entry : kCommands) {
     if (strcmp(name, entry.name) == 0) {
       entry.handler();
+      protocol::endPendingReply();
       if (protocol::faultPending() && !protocol::replied()) {
         protocol::replyErr(protocol::faultMessage());
       } else if (!protocol::replied()) {
@@ -750,6 +863,14 @@ void dispatch() {
     }
   }
   protocol::replyErr("unknown command");
+}
+
+// The handler's run time never counts against the host's lease.
+void dispatch() {
+  host::beginRequest();
+  protocol::beginRequestCycle();
+  runCommand();
+  host::endRequest();
 }
 
 void tickHeartbeat() {
@@ -772,6 +893,7 @@ void setup() {
 
 void loop() {
   if (protocol::poll()) dispatch();
+  host::tick();  // may turn the system off: the host has gone
 
   if (gSystemEnabled) {
     tickHeartbeat();

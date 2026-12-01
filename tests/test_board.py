@@ -253,3 +253,185 @@ def test_led_calibrate_refuses_an_unconfigured_channel(board):
     assert not board._t.requests
     board.leds.calibrate(5, 1.0)
     assert board._t.requests[-1] == ("calibrateLed", (5, 1.0))
+
+
+# -- sessions ------------------------------------------------------------------
+
+def test_status_reports_the_lease_and_why_it_last_turned_off():
+    from syncboard import OffReason
+    board = SyncBoard(StubTransport({"status": tuple("1/0/0/0/0/5000/0/3/2/41873".split("/"))}))
+    status = board.status()
+    assert status.lease_ms == 5000 and status.hold_left_ms == 0
+    assert status.off_count == 3 and status.last_off is OffReason.LEASE
+    assert status.last_off_age_ms == 41873
+
+
+def test_close_with_a_hold_holds_instead_of_disabling(board):
+    board.close(hold_s=10)
+    assert board._t.requests == [("hold", (10000,))]
+
+
+def test_close_disables_by_default(board):
+    board.close()
+    assert [c for c, _ in board._t.requests] == ["disable"]
+    board._t.requests.clear()
+    board.close(disable=False)
+    assert board._t.requests == []
+
+
+def test_long_holds_warn():
+    board = SyncBoard(StubTransport())
+    board.hold(60)
+    with pytest.warns(UserWarning, match="really wanted"):
+        board.hold(3600)
+    assert board._t.requests == [("hold", (60000,)), ("hold", (3600000,))]
+
+
+def test_read_signal_rejects_a_short_reply(board):
+    from syncboard import ProtocolError
+    board._t.replies["readSignal"] = ("3", "0.5", "0.6")
+    with pytest.raises(ProtocolError, match="2 of 3"):
+        board.signals.read(0)
+
+
+class SessionTransport(StubTransport):
+    """Stands in for Transport in SyncBoard.connect."""
+
+    made = []
+
+    def __init__(self, port=None, fail=False):
+        super().__init__()
+        self.port = port
+        self.fail = fail
+        self.closed = False
+        self.handshakes = []
+        self.keepalive = False
+        self.handed_over = False
+        SessionTransport.made.append(self)
+
+    def handshake(self, lease_s=5.0, mode=0, nonce=None, timeout=10.0):
+        from syncboard.protocol import Hello
+        self.handshakes.append((lease_s, mode, timeout))
+        if self.fail:
+            raise KeyboardInterrupt
+        return Hello.from_fields(tuple("syncboard/2.3.0/7/1000/0/5000/0/0/0/0/0/0/0".split("/")))
+
+    def start_keepalive(self):
+        self.keepalive = True
+
+    def set_lease_s(self, lease_s):
+        self.lease = lease_s
+
+    def close(self):
+        self.closed = True
+
+
+def test_connect_maps_recover_to_the_hello_mode(monkeypatch):
+    import syncboard.board as board_module
+    monkeypatch.setattr(board_module, "Transport", SessionTransport)
+    config = MicroscopeConfig()
+    for recover, mode in [("disable", 0), ("keep", 1), ("observe", 2)]:
+        sb = SyncBoard.connect("p", config, recover=recover, lease_s=30)
+        assert sb._t.handshakes == [(30, mode, 10.0)]
+        assert sb._t.keepalive and sb.session.version == "2.3.0"
+    sb = SyncBoard.connect("p", config, keepalive=False)
+    assert not sb._t.keepalive
+    with pytest.raises(ValueError, match="recover"):
+        SyncBoard.connect("p", config, recover="leave")
+
+
+def test_connect_closes_the_port_if_the_handshake_fails(monkeypatch):
+    import syncboard.board as board_module
+    monkeypatch.setattr(board_module, "Transport",
+                        lambda port: SessionTransport(port, fail=True))
+    with pytest.raises(KeyboardInterrupt):
+        SyncBoard.connect("p", MicroscopeConfig())
+    assert SessionTransport.made[-1].closed
+
+
+def test_cli_reports_who_has_the_port(monkeypatch, capsys):
+    import os
+    import syncboard.__main__ as cli
+
+    monkeypatch.setattr(cli, "find_port", lambda: "/dev/ttyACM0")
+    monkeypatch.setattr(cli, "Transport", lambda port: pytest.fail("must not open"))
+    for holder in [(4242, "python minimal_on.py"), (os.getpid(), "this process")]:
+        monkeypatch.setattr(cli, "port_holders", lambda port: [holder])
+        assert cli.main(["status"]) == 2
+        assert f"PID {holder[0]}" in capsys.readouterr().err
+
+
+def test_cli_validates_the_hold(monkeypatch):
+    import syncboard.__main__ as cli
+    monkeypatch.setattr(cli, "Transport", lambda port: pytest.fail("must not open"))
+    for argv in (["hold"], ["hold", "0.5"], ["hold", "50000"]):
+        with pytest.raises(SystemExit):
+            cli.main(argv)
+
+
+def test_close_keeps_a_hold_the_board_still_has():
+    status = tuple("1/0/0/0/0/5000/29000/0/0/0".split("/"))
+    board = SyncBoard(StubTransport({"status": status}))
+    board.hold(30)
+    board.close()
+    assert [c for c, _ in board._t.requests] == ["hold", "status"]  # no disable
+    # The board's hold already ended (a reconnect, reset_config, a timeout).
+    board = SyncBoard(StubTransport({"status": tuple("1/0/0/0/0/5000/0/1/1/5".split("/"))}))
+    board.hold(30)
+    board.close()
+    assert [c for c, _ in board._t.requests] == ["hold", "status", "disable"]
+    board = SyncBoard(StubTransport({"status": status}))
+    board.hold(30)
+    board.disable()
+    board.close()
+    assert [c for c, _ in board._t.requests] == ["hold", "disable", "disable"]
+
+
+def test_close_with_hold_zero_releases_and_disables():
+    board = SyncBoard(StubTransport())
+    board.close(hold_s=0)
+    assert board._t.requests == [("hold", (0,)), ("disable", ())]
+    board = SyncBoard(StubTransport())
+    with pytest.raises(ValueError):
+        board.close(hold_s=0.5)
+    assert board._t.requests == []
+
+
+def test_hold_range_is_checked():
+    board = SyncBoard(StubTransport())
+    for seconds in (0, 0.5, 13 * 3600):
+        with pytest.raises(ValueError, match="1 s .. 12 h"):
+            board.hold(seconds)
+    assert board._t.requests == []
+
+
+def test_observe_applies_the_connections_lease(monkeypatch):
+    import syncboard.board as board_module
+
+    monkeypatch.setattr(board_module, "Transport", SessionTransport)
+    sb = SyncBoard.connect("p", MicroscopeConfig(), recover="observe", lease_s=30)
+    assert sb._t.requests == [("lease", (30000,))] and sb._t.lease == 30
+    sb = SyncBoard.connect("p", MicroscopeConfig(), recover="observe")  # 5 s: as it is
+    assert sb._t.requests == []
+
+
+def test_connect_reopens_if_the_taken_over_port_is_dead(monkeypatch):
+    import syncboard.board as board_module
+    from syncboard import LinkError
+
+    made = []
+
+    class Dead(SessionTransport):
+        def __init__(self, port=None):
+            super().__init__(port)
+            self.handed_over = not made
+            made.append(self)
+
+        def handshake(self, *args, **kwargs):
+            if self.handed_over:
+                raise LinkError("link to /dev/ttyACM0 lost (EIO)")
+            return super().handshake(*args, **kwargs)
+
+    monkeypatch.setattr(board_module, "Transport", Dead)
+    sb = SyncBoard.connect("p", MicroscopeConfig())
+    assert len(made) == 2 and made[0].closed and sb._t is made[1]

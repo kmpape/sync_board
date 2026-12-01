@@ -4,6 +4,7 @@
 #include <Wire.h>
 
 #include "Chips.h"
+#include "Host.h"
 #include "Pins.h"
 #include "Protocol.h"
 #include "State.h"
@@ -103,6 +104,17 @@ void heartbeatPulse(int delayMs) {
   digitalWriteFast(pins::kHeartbeat, HIGH);
   delay(delayMs);
   digitalWriteFast(pins::kHeartbeat, LOW);
+}
+
+bool waitServiced(uint32_t ms) {
+  const uint32_t start = millis();
+  while (millis() - start + 20 <= ms) {
+    if (host::abortRequested()) return false;
+    heartbeatPulse(10);
+  }
+  const uint32_t spent = millis() - start;
+  if (spent < ms) delay(ms - spent);
+  return true;
 }
 
 int gpioIndexFromLabel(int label) {

@@ -12,6 +12,13 @@ Typical use::
 All methods are synchronous: they return (or raise) once the firmware has
 executed the command. Firmware-side rejections raise
 :class:`syncboard.CommandError` with the firmware's explanation.
+
+The board only stays enabled while this program is connected: it turns
+itself off when the port closes (the program exits or dies, however that
+happens), or when no request arrives within the lease (5 s by default; a
+background thread pings while the program is idle, so only a frozen process
+lets it lapse). To keep it on with no program connected, use
+:meth:`SyncBoard.hold`.
 """
 
 from __future__ import annotations
@@ -21,12 +28,20 @@ import math
 import os
 import statistics
 import time
+import warnings
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import Sequence
 
 from syncboard.config import ConfigError, MicroscopeConfig, load_config
-from syncboard.protocol import SyncBoardError
+from syncboard.protocol import (
+    Hello,
+    LinkError,
+    OffReason,
+    PrevOwner,
+    ProtocolError,
+    SyncBoardError,
+)
 from syncboard.transport import Transport
 
 logger = logging.getLogger("syncboard")
@@ -80,6 +95,11 @@ class Status:
     magnet_board_attached: bool
     sync_mode: int
     screener_board_attached: bool
+    lease_ms: int = 0              # the board turns off this long after a request
+    hold_left_ms: int = 0          # stays on with no host for this long (0 = no hold)
+    off_count: int = 0             # off transitions since boot
+    last_off: OffReason = OffReason.NONE
+    last_off_age_ms: int = 0
 
 
 @dataclass(frozen=True)
@@ -152,7 +172,11 @@ class SyncBoard:
     :attr:`io`, :attr:`imaging`.
     """
 
-    ENABLE_TIMEOUT_S = 5.0  # disable blocks ~1 s in firmware
+    ENABLE_TIMEOUT_S = 5.0  # enable waits up to 2.5 s for the heartbeat to have been off
+    #: Holds longer than this warn: the board stays on with nothing connected.
+    HOLD_WARN_S = 5 * 60
+    MAX_HOLD_S = 12 * 3600
+    _RECOVER_MODES = {"disable": 0, "keep": 1, "observe": 2}
 
     def __init__(self, transport: Transport,
                  config: MicroscopeConfig | None = None):
@@ -165,24 +189,85 @@ class SyncBoard:
         self.signals = SignalApi(transport)
         self.io = IoApi(transport)
         self.imaging = ImagingApi(transport)
+        #: The board's hello reply at connect (None for a bare transport).
+        self.session: Hello | None = None
+        self._hold_until = 0.0
+
+    # A hold this program set; kept on the transport, which re-arms it after
+    # a reconnect.
+    @property
+    def _hold_until(self) -> float:
+        return getattr(self._t, "hold_until", 0.0)
+
+    @_hold_until.setter
+    def _hold_until(self, deadline: float) -> None:
+        self._t.hold_until = deadline
 
     @classmethod
     def connect(cls, port: str | None = None,
                 config: str | os.PathLike | MicroscopeConfig | None = None,
+                *, recover: str = "disable", lease_s: float = 5.0,
+                keepalive: bool = True, timeout_s: float = 10.0,
                 ) -> "SyncBoard":
         """Opens the board (auto-discovering the port if none is given) and
-        verifies it answers as a SyncBoard.
+        starts a session with it.
 
         ``config`` is the microscope configuration: a loaded
         :class:`~syncboard.config.MicroscopeConfig`, a path to the TOML
         file, or None to use ``$SYNCBOARD_CONFIG`` /
         ``~/.config/syncboard/microscope.toml`` (missing file = empty
         configuration).
+
+        The port is opened exclusively: a second program gets
+        :class:`~syncboard.PortBusy` naming the one that has it. A second
+        connect in the same program takes the first one's port over.
+
+        ``recover`` says what to do with a board something else left
+        enabled (a hold, or a terminal): ``"disable"`` turns it off, so
+        connect always starts from a disabled board; ``"keep"`` adopts it as
+        it is; ``"observe"`` changes nothing (see :attr:`session`).
+
+        ``lease_s`` (0.25..600) is how long the board stays enabled without
+        a request. ``keepalive`` pings it from a background thread whenever
+        the program has been idle for a fifth of that (at most 1 s), so the
+        lease only runs out if the process freezes. Pass ``keepalive=False``
+        for a control loop whose own requests must keep the board on: it
+        then turns off if the loop stalls for longer than the lease.
+
+        ``timeout_s`` covers a board still busy with a command from an
+        earlier program (up to ~7 s).
         """
         if not isinstance(config, MicroscopeConfig):
             config = load_config(config)
-        board = cls(Transport(port), config)
-        board.ping()
+        try:
+            mode = cls._RECOVER_MODES[recover]
+        except KeyError:
+            raise ValueError(f"recover must be one of {sorted(cls._RECOVER_MODES)}, "
+                             f"not {recover!r}") from None
+        transport = Transport(port)
+        try:
+            try:
+                hello = transport.handshake(lease_s, mode=mode, timeout=timeout_s)
+            except LinkError:
+                if not transport.handed_over:
+                    raise
+                # The earlier connection's port had died (a replug): open afresh.
+                transport.close()
+                transport = Transport(port)
+                hello = transport.handshake(lease_s, mode=mode, timeout=timeout_s)
+            if mode == 2 and hello.lease_ms != round(lease_s * 1000):
+                # Observe keeps the board's state, but the lease is this
+                # connection's (opening the port reset it to the default).
+                transport.request("lease", round(lease_s * 1000))
+                transport.set_lease_s(lease_s)
+            board = cls(transport, config)
+            board.session = hello
+            _log_previous_state(hello, recover)
+            if keepalive:
+                transport.start_keepalive()
+        except BaseException:
+            transport.close()
+            raise
         return board
 
     def __enter__(self) -> "SyncBoard":
@@ -191,22 +276,94 @@ class SyncBoard:
     def __exit__(self, *exc_info) -> None:
         self.close()
 
-    def close(self, disable: bool = True) -> None:
-        """Disables the system (best effort) and closes the port."""
+    def close(self, disable: bool = True, hold_s: float | None = None) -> None:
+        """Closes the port. The board turns itself off when the port closes,
+        so ``disable`` only makes that explicit (and waits for it). A hold
+        set with :meth:`hold` is kept, and ``hold_s`` sets one, which keeps
+        the board enabled for that long with no program connected
+        (``hold_s=0`` ends a hold instead)."""
+        if hold_s:
+            self._check_hold_s(hold_s)  # before anything changes
         try:
-            if disable:
-                self.disable()
+            if hold_s:
+                self.hold(hold_s)
+            else:
+                if hold_s == 0:
+                    self.release_hold()
+                if disable and not self._still_held():
+                    self.disable()
         except Exception:
-            logger.warning("could not disable the system while closing", exc_info=True)
+            logger.warning("could not %s the system while closing",
+                           "hold" if hold_s is not None else "disable", exc_info=True)
         finally:
             self._t.close()
 
-    def reconnect(self) -> None:
-        """Reopens the serial connection, rediscovering the port by USB id
-        (the board sometimes re-enumerates on a different path). The board's
-        state is unknown afterwards; re-run :meth:`initialise`."""
-        self._t.reconnect()
-        self.ping()
+    def reconnect(self, force: bool = False) -> Hello:
+        """Reopens a lost link (after a USB reset, or when the board
+        re-enumerated, possibly on another path) and resumes the session.
+        The keepalive tries this once by itself.
+
+        Returns the board's hello. A board that was held is still enabled
+        and carries on (a hold set with :meth:`hold` is re-armed for the time
+        it had left). Otherwise it turned itself off when the link went
+        (Linux drops DTR when it re-probes the port; ``hello.last_off`` says
+        why) and needs :meth:`initialise` again. Does nothing while the link
+        works, unless ``force``, which closes the port first: the board then
+        turns off unless held.
+        """
+        old = self._t.session
+        hello = self._t.reconnect(force=force)
+        if old is not None and hello.uptime_ms < old.uptime_ms:
+            logger.warning("the board rebooted; its state is lost (re-run initialise)")
+        elif hello is not old and hello.prev_owner != PrevOwner.THIS_SESSION:
+            logger.warning("the board turned itself off while the link was down: %s",
+                           hello.last_off.describe())
+        self.session = hello
+        return hello
+
+    def hold(self, seconds: float) -> None:
+        """Keeps the board enabled (or allows enabling it) for up to
+        ``seconds`` (1 s..12 h) with no program connected, e.g. between
+        scripts: :meth:`close` and leaving a ``with`` block keep it. The
+        hold always expires, and the board then turns off unless this
+        program is still connected. Calling hold again re-arms it;
+        :meth:`release_hold`, :meth:`disable` (so also :meth:`initialise`),
+        :meth:`reset_config` or a new connect (other than
+        ``recover="observe"``) end it."""
+        self._check_hold_s(seconds)
+        if seconds > self.HOLD_WARN_S:
+            warnings.warn(
+                f"holding the SyncBoard enabled for {seconds / 60:.0f} min with no program "
+                f"connected: is this really wanted? (sb.release_hold() or "
+                f"'python -m syncboard off' ends it)", stacklevel=2)
+        self._t.request("hold", round(seconds * 1000))
+        self._hold_until = time.monotonic() + seconds
+
+    def _check_hold_s(self, seconds: float) -> None:
+        if not 1 <= seconds <= self.MAX_HOLD_S:
+            raise ValueError(f"a hold lasts 1 s .. 12 h, not {seconds} s "
+                             f"(release_hold() ends one)")
+
+    def _still_held(self) -> bool:
+        """Whether a hold this program set is still on, asking the board: a
+        reset_config or an image sequence timeout ends it, too."""
+        if time.monotonic() >= self._hold_until:
+            return False
+        left_ms = self.status().hold_left_ms
+        if left_ms:
+            logger.info("leaving the board held for another %.0f s", left_ms / 1000)
+        return left_ms > 0
+
+    def release_hold(self) -> None:
+        """Ends a hold: the board turns off again when the port closes."""
+        self._hold_until = 0.0
+        self._t.request("hold", 0)
+
+    def set_lease(self, seconds: float) -> None:
+        """How long (0.25..600 s) the board stays enabled without a request;
+        the keepalive adapts its pace."""
+        self._t.request("lease", round(seconds * 1000))
+        self._t.set_lease_s(seconds)
 
     # -- system --------------------------------------------------------------
 
@@ -219,12 +376,17 @@ class SyncBoard:
 
     def status(self) -> Status:
         fields = self._t.request("status")
+        session = ()
+        if len(fields) >= 10:
+            session = (int(fields[5]), int(fields[6]), int(fields[7]),
+                       OffReason(int(fields[8])), int(fields[9]))
         return Status(
-            enabled=fields[0] == "1",
-            led_board_attached=fields[1] == "1",
-            magnet_board_attached=fields[2] == "1",
-            sync_mode=int(fields[3]),
-            screener_board_attached=fields[4] == "1",
+            fields[0] == "1",
+            fields[1] == "1",
+            fields[2] == "1",
+            int(fields[3]),
+            fields[4] == "1",
+            *session,
         )
 
     def initialise(self, led_board: bool = False, magnet_board: bool = False,
@@ -247,11 +409,15 @@ class SyncBoard:
         self._t.request("enable", timeout=self.ENABLE_TIMEOUT_S)
 
     def disable(self) -> None:
-        """Stops all activity and puts every output into a safe state."""
+        """Stops all activity and puts every output into a safe state. Also
+        ends a hold."""
+        self._hold_until = 0.0
         self._t.request("disable", timeout=self.ENABLE_TIMEOUT_S)
 
     def reset_config(self) -> None:
-        """Soft reset of all configuration; leaves the system disabled."""
+        """Soft reset of all configuration; leaves the system disabled (and
+        ends a hold)."""
+        self._hold_until = 0.0
         self._t.request("resetConfig", timeout=self.ENABLE_TIMEOUT_S)
 
     def factory_reset(self) -> None:
@@ -797,7 +963,9 @@ class SignalApi:
         """
         fields = self._t.request("readSignal", index, timeout=10.0)
         count = int(fields[0])
-        return [float(f) for f in fields[1 : 1 + count]]
+        if len(fields) != 1 + count:
+            raise ProtocolError(f"readSignal sent {len(fields) - 1} of {count} values")
+        return [float(f) for f in fields[1:]]
 
 
 class IoApi:
@@ -910,3 +1078,17 @@ class ImagingApi:
             if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError(f"image sequence still running after {timeout:.1f} s")
             time.sleep(poll_interval_s)
+
+
+def _log_previous_state(hello: Hello, recover: str) -> None:
+    """Says at connect what the board was doing before this session."""
+    if hello.prev_owner == PrevOwner.OTHER:
+        if recover == "disable":
+            logger.warning("the board was left enabled by another session (a hold, or a "
+                           "terminal); turned it off (pass recover='keep' to adopt it)")
+        else:
+            logger.info("the board was left enabled by another session; %s it",
+                        "adopted" if recover == "keep" else "observing")
+    elif hello.off_count:
+        logger.info("the board last turned off %.1f s ago: %s",
+                    hello.last_off_age_ms / 1000, hello.last_off.describe())

@@ -61,7 +61,57 @@ Argument semantics are documented on the handlers in `src/main.cpp` and in
 the subsystem headers.
 
 The protocol is debuggable by hand: connect a serial monitor and type
-`$1/ping` or `$2/status`.
+`$1/ping` or `$2/status`. Ctrl-X discards a mistyped line.
+
+`$` is reserved: it always starts a new line, discarding any partial one, so
+no argument may contain it. Lines that are not requests (our own output
+echoed back by a terminal, junk) never run.
+
+### The board turns itself off when its host goes
+
+The board only stays enabled while a host is demonstrably connected
+(`src/Host.h`). It runs the normal disable teardown, and records why, when:
+
+- **the port closes** (DTR drops): the program exited, crashed or was
+  killed, the terminal closed. This happens at once, ~20 ms after the
+  process dies;
+- **no request arrives within the lease**, 5 s by default (`lease/<ms>`,
+  0.25–600 s): the program froze, or the cable is out with the Teensy
+  powered from the board (R4-3);
+- **a hold expires**, unless the program that enabled the board is still
+  connected (below).
+
+A command's own run time never counts against the lease, and `enable` is
+refused while nothing has the port open. The Python client pings the board
+from a background thread whenever it has been idle for a second, so an idle
+program (in `input()`, a notebook between cells) keeps it on.
+
+To keep the board enabled with no program connected, hold it: `hold/<ms>`
+(1 s–12 h; a hold over 5 min logs a warning). Every hold expires, and the
+board then turns off unless the program that enabled it is still connected
+(for that program the rules above apply again). `hold/0`, `disable` or a
+new driver session (other than an observing one) end it sooner. From a
+terminal:
+
+```
+$1/lease/600000   then  $2/enable   stays on while you send a request at least
+                                    every 10 min; off at once when the terminal closes
+$1/hold/3600000   then  $2/enable   stays on for 1 h with nothing connected
+printf '$1/hold/600000\n$2/enable\n' > /dev/ttyACM0      the same, one-shot
+```
+
+A driver starts with `hello/<nonce>/<lease_ms>/<mode>`: mode 0 takes over
+(turning off a board some other session left enabled), 1 adopts it, 2 only
+observes. The reply says what the board was doing: see
+`syncboard.Hello`. After a hello that takes over or adopts (or once an
+observing session enables the board), tags must increase, so a replayed
+request cannot run.
+
+From the shell, `python -m syncboard status` shows the board's state
+without changing it, `python -m syncboard off` turns it off (even if held),
+and `python -m syncboard hold SECONDS` holds it (`hold 0` ends a hold). If
+a program has the port open, they name it without touching the board:
+closing that program turns the board off, unless it set a hold.
 
 ### Command reference
 
@@ -74,10 +124,14 @@ inputs 0–11 (12 = AINCOM).
 
 | Command | Arguments | Ok reply values |
 |---|---|---|
+| `hello` | nonce (1–20 digits)[, leaseMs[, mode 0 take over / 1 adopt / 2 observe]] | `syncboard`, version, nonce, uptime ms, enabled, lease ms, hold left ms, off count, last off reason, its age ms, previous owner 0 none / 1 this nonce / 2 other, output lines dropped, partial lines discarded, replays dropped |
+| `ka` | — | enabled, off count, last off reason (keepalive) |
+| `lease` | [ms 250–600000] | lease ms |
+| `hold` | ms (0 = release, 1000–43200000) | hold left ms |
 | `ping` | — | `syncboard`, version, uptime ms |
-| `status` | — | enabled, ledAttached, magnetAttached, syncMode, screenerAttached |
+| `status` | — | enabled, ledAttached, magnetAttached, syncMode, screenerAttached, lease ms, hold left ms, off count, last off reason, its age ms |
 | `activity` | — | active-signal bitmask, imaging running |
-| `enable` / `disable` | — | — (disable blocks ~1 s) |
+| `enable` / `disable` | — | — (enable waits until the heartbeat has been off 2.5 s, see below; disable also ends a hold) |
 | `resetConfig` | — | — |
 | `factoryReset` | — | — (erases EEPROM/calibrations) |
 | `attachLed` / `attachMagnet` / `attachScreener` | present | — |
@@ -133,7 +187,15 @@ inputs 0–11 (12 = AINCOM).
 
 Signal `mode` values match `syncboard.SignalMode` (documented in
 `src/Signals.h`); `option` is the target channel/pin/sensor, or the slave
-bitmask for a conductor.
+bitmask for a conductor. Last-off reasons match `syncboard.OffReason`:
+0 none since boot, 1 disable, 2 lease, 3 port closed, 4 takeover, 5 image
+sequence timeout, 6 hold expired.
+
+Disabling stops the heartbeat. The SyncBoard's watchdog (STWD100NY, timeout
+1.12–2.24 s) only drops HB to the attached boards once it times out, so
+`enable` waits until the heartbeat has been off for 2.5 s: the boards always
+see the drop between a disable and the next enable. `disable` itself returns
+at once.
 
 ## Python client
 
@@ -232,7 +294,26 @@ log.addHandler(logging.StreamHandler())
 
 
 Leaving the `with` block disables the system (all outputs safe) and closes
-the port; pass `sb.close(disable=False)` to skip that.
+the port. The board would turn itself off at the close anyway, and does so
+however the program ends (an exception, Ctrl-C, a kill, a crash), so
+`sb.close(disable=False)` just closes faster. To leave the board on after
+the program ends, use `sb.close(hold_s=...)`, or `sb.hold(seconds)`, which
+leaving the `with` block keeps. (`initialise()` and `disable()` end a
+hold.)
+
+`SyncBoard.connect()` opens the port exclusively: a second program gets
+`syncboard.PortBusy` naming the one that has it, and a second connect in the
+same program (a notebook re-running its connect cell) takes the port over.
+It starts from a disabled board, turning off one that something else left
+on; pass `recover="keep"` to adopt it as it is. `lease_s` sets the lease
+(the keepalive paces itself to it), and `keepalive=False` makes a control
+loop's own requests the only thing keeping the board on. A command that
+needs an enabled system raises `syncboard.BoardDisabled`, whose message
+says why the board is off. If the USB link drops, requests raise
+`syncboard.LinkError`; the keepalive reconnects by itself (finding the
+board by serial number, under a new device name if need be), or call
+`sb.reconnect()`. Linux drops DTR when it re-probes the port, so unless it
+was held the board is off afterwards: re-run `initialise`.
 
 Run the unit tests with `uv run --group dev pytest` (no hardware needed).
 

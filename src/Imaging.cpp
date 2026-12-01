@@ -272,7 +272,7 @@ void tick() {
 
   if (running() && (uint32_t)(micros() - sequenceStartUs) > kSequenceTimeoutUs) {
     protocol::logf("ERROR: image sequence timed out; disabling the system as a precaution");
-    system_::setEnabled(false);  // also hard-resets imaging and turns LEDs off
+    system_::setEnabled(false, host::Off::kImaging);  // also hard-resets imaging, LEDs off
   }
 }
 
