@@ -208,6 +208,7 @@ class SyncBoard:
                 config: str | os.PathLike | MicroscopeConfig | None = None,
                 *, recover: str = "disable", lease_s: float = 5.0,
                 keepalive: bool = True, timeout_s: float = 10.0,
+                usb_reset: bool = True,
                 ) -> "SyncBoard":
         """Opens the board (auto-discovering the port if none is given) and
         starts a session with it.
@@ -235,7 +236,11 @@ class SyncBoard:
         then turns off if the loop stalls for longer than the lease.
 
         ``timeout_s`` covers a board still busy with a command from an
-        earlier program (up to ~7 s).
+        earlier program (up to ~7 s). If the board has not answered by then,
+        its USB link may be wedged: with ``usb_reset``, connect resets the
+        USB device once (as ``usbreset 16c0:0483`` does, no replug needed)
+        and tries again, and so does every later :meth:`reconnect`. Only a
+        SyncBoard's Teensy that no other process has open is reset.
         """
         if not isinstance(config, MicroscopeConfig):
             config = load_config(config)
@@ -246,14 +251,16 @@ class SyncBoard:
                              f"not {recover!r}") from None
         transport = Transport(port)
         try:
+            transport.auto_usb_reset = usb_reset
             try:
                 hello = transport.handshake(lease_s, mode=mode, timeout=timeout_s)
             except LinkError:
-                if not transport.handed_over:
+                if not transport.handed_over or transport.usb_reset_tried:
                     raise
                 # The earlier connection's port had died (a replug): open afresh.
                 transport.close()
                 transport = Transport(port)
+                transport.auto_usb_reset = usb_reset
                 hello = transport.handshake(lease_s, mode=mode, timeout=timeout_s)
             if mode == 2 and hello.lease_ms != round(lease_s * 1000):
                 # Observe keeps the board's state, but the lease is this
@@ -298,10 +305,14 @@ class SyncBoard:
         finally:
             self._t.close()
 
-    def reconnect(self, force: bool = False) -> Hello:
+    def reconnect(self, force: bool = False, usb_reset: bool = False) -> Hello:
         """Reopens a lost link (after a USB reset, or when the board
         re-enumerated, possibly on another path) and resumes the session.
-        The keepalive tries this once by itself.
+        The keepalive tries this once by itself. If requests keep timing out
+        although nothing else is wrong, the USB link may have wedged:
+        ``usb_reset`` resets the USB device first (no replug needed). A
+        reconnect whose board does not answer resets it too, once, unless
+        connect had ``usb_reset=False``.
 
         Returns the board's hello. A board that was held is still enabled
         and carries on (a hold set with :meth:`hold` is re-armed for the time
@@ -312,7 +323,7 @@ class SyncBoard:
         turns off unless held.
         """
         old = self._t.session
-        hello = self._t.reconnect(force=force)
+        hello = self._t.reconnect(force=force, usb_reset=usb_reset)
         if old is not None and hello.uptime_ms < old.uptime_ms:
             logger.warning("the board rebooted; its state is lost (re-run initialise)")
         elif hello is not old and hello.prev_owner != PrevOwner.THIS_SESSION:

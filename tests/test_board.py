@@ -307,9 +307,11 @@ class SessionTransport(StubTransport):
         self.handshakes = []
         self.keepalive = False
         self.handed_over = False
+        self.auto_usb_reset = True
+        self.usb_reset_tried = False
         SessionTransport.made.append(self)
 
-    def handshake(self, lease_s=5.0, mode=0, nonce=None, timeout=10.0):
+    def handshake(self, lease_s=5.0, mode=0, nonce=None, timeout=10.0, usb_reset=None):
         from syncboard.protocol import Hello
         self.handshakes.append((lease_s, mode, timeout))
         if self.fail:
@@ -335,7 +337,9 @@ def test_connect_maps_recover_to_the_hello_mode(monkeypatch):
         assert sb._t.handshakes == [(30, mode, 10.0)]
         assert sb._t.keepalive and sb.session.version == "2.3.0"
     sb = SyncBoard.connect("p", config, keepalive=False)
-    assert not sb._t.keepalive
+    assert not sb._t.keepalive and sb._t.auto_usb_reset
+    sb = SyncBoard.connect("p", config, usb_reset=False)
+    assert not sb._t.auto_usb_reset
     with pytest.raises(ValueError, match="recover"):
         SyncBoard.connect("p", config, recover="leave")
 
@@ -435,3 +439,52 @@ def test_connect_reopens_if_the_taken_over_port_is_dead(monkeypatch):
     monkeypatch.setattr(board_module, "Transport", Dead)
     sb = SyncBoard.connect("p", MicroscopeConfig())
     assert len(made) == 2 and made[0].closed and sb._t is made[1]
+
+
+def test_connect_does_not_retry_after_a_failed_usb_reset(monkeypatch):
+    import syncboard.board as board_module
+    from syncboard import LinkError
+    made = []
+
+    class Wedged(SessionTransport):
+        def __init__(self, port=None):
+            super().__init__(port)
+            self.handed_over = True  # a re-run connect cell
+            made.append(self)
+
+        def handshake(self, *args, **kwargs):
+            self.usb_reset_tried = True
+            raise LinkError("no reply to hello within 10 s, and resetting the USB link "
+                            "failed: could not reopen the SyncBoard")
+
+    monkeypatch.setattr(board_module, "Transport", Wedged)
+    with pytest.raises(LinkError, match="resetting the USB link failed"):
+        SyncBoard.connect("p", MicroscopeConfig())
+    assert len(made) == 1 and made[0].closed
+
+
+def test_cli_reset_resets_then_shows_the_board(monkeypatch, capsys):
+    import syncboard.__main__ as cli
+
+    events = []
+
+    class Shown(SessionTransport):
+        def __init__(self, port=None):
+            super().__init__(port)
+            events.append(("open", port))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.close()
+
+    monkeypatch.setattr(cli, "find_port", lambda serial_number=None: "/dev/ttyACM1"
+                        if serial_number else "/dev/ttyACM0")
+    monkeypatch.setattr(cli, "port_holders", lambda port: [])
+    monkeypatch.setattr(cli, "_usb_serial_number", lambda port: "15087930")
+    monkeypatch.setattr(cli, "reset_usb_device", lambda port: events.append(("reset", port)))
+    monkeypatch.setattr(cli, "Transport", Shown)
+    assert cli.main(["reset"]) == 0
+    assert events == [("reset", "/dev/ttyACM0"), ("open", "/dev/ttyACM1")]
+    assert "reset the USB link" in capsys.readouterr().out

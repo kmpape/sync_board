@@ -67,7 +67,8 @@ requests (a frozen program, or a pulled cable), and when a hold expires
 (with the cable pulled while a program had the port, one lease after the
 hold expires; README, "The board turns itself off when its host goes"). To check or
 force it from a shell, use `python -m syncboard status` or `python -m
-syncboard off`.
+syncboard off`. If the board stops answering altogether (its USB link
+wedged), `python -m syncboard reset` resets the link without a replug.
 
 ## 2. Smoke test
 

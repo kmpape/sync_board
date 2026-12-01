@@ -4,6 +4,10 @@
     python -m syncboard off            turn it off, even if held
     python -m syncboard hold SECONDS   keep it on with no program connected
     python -m syncboard hold 0         end a hold
+    python -m syncboard reset          reset its USB link (if it stopped answering)
+
+Status, off and hold reset the USB link by themselves if the board does
+not answer.
 
 All take ``--port`` (default: found by USB id). If another program (or
 this one) has the port open, they name it and exit with status 2 without
@@ -17,8 +21,18 @@ import argparse
 import sys
 
 from syncboard.board import SyncBoard
-from syncboard.protocol import Hello, PortBusy, SyncBoardError
-from syncboard.transport import Transport, _busy_message, find_port, port_holders
+from syncboard.protocol import Hello, LinkError, PortBusy, SyncBoardError
+import time
+
+from syncboard.transport import (
+    SyncBoardNotFound,
+    Transport,
+    _busy_message,
+    _usb_serial_number,
+    find_port,
+    port_holders,
+    reset_usb_device,
+)
 
 _TAKE_OVER, _OBSERVE = 0, 2
 
@@ -54,9 +68,17 @@ def _run(args: argparse.Namespace) -> int:
     holders = port_holders(port)  # this process too: a live SyncBoard here
     if holders:
         raise PortBusy(_busy_message(port, holders), holders)
-    with Transport(port) as t:
-        if args.command == "status":
-            print(_describe(t.handshake(mode=_OBSERVE), t.port))
+    if args.command == "reset":
+        serial_number = _usb_serial_number(port)
+        reset_usb_device(port)
+        transport = _open_again(serial_number)
+        print("reset the USB link; the board now:")
+    else:
+        transport = Transport(port)
+    with transport as t:
+        if args.command in ("status", "reset"):
+            print(_describe(t.handshake(mode=_OBSERVE, usb_reset=args.command == "status"),
+                            t.port))
         elif args.command == "off":
             before = t.handshake(mode=_OBSERVE)
             t.handshake(mode=_TAKE_OVER)  # turns it off unless already off
@@ -85,6 +107,19 @@ def _run(args: argparse.Namespace) -> int:
     return 0
 
 
+def _open_again(serial_number: str | None, timeout_s: float = 5.0) -> Transport:
+    """Opens the port after a USB reset: it may come back under a new name,
+    and only once udev has set its permissions."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            return Transport(find_port(serial_number=serial_number))
+        except (SyncBoardNotFound, LinkError):
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m syncboard",
                                      description="Check or turn off the SyncBoard.")
@@ -94,6 +129,8 @@ def main(argv: list[str] | None = None) -> int:
     commands.add_parser("off", help="turn the board off, even if held")
     hold = commands.add_parser("hold", help="keep the board on with no program connected")
     hold.add_argument("seconds", type=float, help="how long (1 s .. 12 h; 0 ends a hold)")
+    commands.add_parser("reset", help="reset the board's USB link, if it stopped answering "
+                                      "(the board turns off unless held)")
     args = parser.parse_args(argv)
     if args.command == "hold" and not (args.seconds == 0 or
                                        1 <= args.seconds <= SyncBoard.MAX_HOLD_S):

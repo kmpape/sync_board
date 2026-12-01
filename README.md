@@ -112,6 +112,7 @@ without changing it, `python -m syncboard off` turns it off (even if held),
 and `python -m syncboard hold SECONDS` holds it (`hold 0` ends a hold). If
 a program has the port open, they name it without touching the board:
 closing that program turns the board off, unless it set a hold.
+`python -m syncboard reset` resets the board's USB link (below).
 
 ### Command reference
 
@@ -314,6 +315,21 @@ says why the board is off. If the USB link drops, requests raise
 board by serial number, under a new device name if need be), or call
 `sb.reconnect()`. Linux drops DTR when it re-probes the port, so unless it
 was held the board is off afterwards: re-run `initialise`.
+
+The USB link can also wedge: the firmware keeps running, but nothing gets
+through, not even a reboot request, until the USB device is reset (seen
+once, after USB-reset stress tests). So when the board does not answer a
+connect within `timeout_s`, connect resets its USB device once, as
+`usbreset 16c0:0483` does, and tries again; so does a reconnect (the
+keepalive's too) whose board does not answer, and `python -m syncboard
+status`, `off` and `hold`. `usb_reset=False` turns this off for the
+connection. If a running program's requests keep timing out,
+`sb.reconnect(usb_reset=True)` resets the link and resumes, and `python -m
+syncboard reset` does it from a shell. No replug is needed, but the board
+turns off (unless held), and the reset needs write access to the USB device
+node, which the Teensy udev rule (`MODE:="0666"` for 16c0:04xx) gives. Only
+a SyncBoard's Teensy (16C0:0483) that no other process has open is ever
+reset; otherwise the timeout says why.
 
 Run the unit tests with `uv run --group dev pytest` (no hardware needed).
 

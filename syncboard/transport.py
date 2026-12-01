@@ -18,6 +18,7 @@ import secrets
 import threading
 import time
 import weakref
+from typing import Callable
 
 import serial
 import serial.tools.list_ports
@@ -70,12 +71,82 @@ class SyncBoardNotFound(ProtocolError):
     """No serial port matching the SyncBoard's USB id was found."""
 
 
-def _usb_serial_number(device: str) -> str | None:
+def _port_info(device: str):
     real = os.path.realpath(device)
     for port in serial.tools.list_ports.comports():
         if os.path.realpath(port.device) == real:
-            return port.serial_number
+            return port
     return None
+
+
+def _usb_serial_number(device: str) -> str | None:
+    port = _port_info(device)
+    return port.serial_number if port is not None else None
+
+
+USBDEVFS_RESET = 0x5514  # _IO('U', 20), linux/usbdevice_fs.h
+
+
+def usb_device_node(device: str) -> str | None:
+    """The /dev/bus/usb/BBB/DDD node of the USB device behind a serial port,
+    or None if it is not a USB port."""
+    return _usb_node(_port_info(device))
+
+
+def _usb_node(port) -> str | None:
+    path = getattr(port, "usb_device_path", None)
+    if not path:
+        return None
+    try:
+        with open(os.path.join(path, "busnum")) as f:
+            bus = int(f.read())
+        with open(os.path.join(path, "devnum")) as f:
+            dev = int(f.read())
+    except (OSError, ValueError):
+        return None
+    return f"/dev/bus/usb/{bus:03d}/{dev:03d}"
+
+
+def reset_usb_device(device: str, before_reset: Callable[[], None] | None = None) -> None:
+    """Resets the USB device behind a serial port, as ``usbreset 16c0:0483``
+    does. This clears a wedged USB link (the firmware keeps running, but
+    nothing gets through) without a replug. The host re-enumerates the
+    device, so an open port stops working and may come back under another
+    name; Linux drops DTR as it does, so the board turns off unless held.
+    Needs write access to the node, which the Teensy udev rule gives.
+
+    Only a SyncBoard's Teensy (USB id 16C0:0483) that no other process has
+    open is reset: anything else raises LinkError (PortBusy if another
+    process has it) before anything is touched. ``before_reset`` runs once
+    the reset is certain, just before it (the driver closes its own port
+    there, so that the port keeps its name)."""
+    port = _port_info(device)
+    if port is None or f"VID:PID={TEENSY_HWID}" not in port.hwid.upper():
+        raise LinkError(f"{device} is not a SyncBoard (USB id {TEENSY_HWID}), so its USB "
+                        f"device is not reset")
+    others = [h for h in port_holders(device) if h[0] != os.getpid()]
+    if others:
+        raise PortBusy(f"not resetting its USB device: {_busy_message(device, others)}", others)
+    node = _usb_node(port)
+    if node is None or fcntl is None:
+        raise LinkError(f"found no USB device behind {device} to reset")
+    try:
+        fd = os.open(node, os.O_WRONLY)
+    except PermissionError as e:
+        raise LinkError(f"no permission to reset {node}: install the Teensy udev rule "
+                        f"(MODE 0666 for 16c0:04xx), or run 'sudo usbreset 16c0:0483'") from e
+    except OSError as e:
+        raise LinkError(f"could not open {node} to reset it: {e}") from e
+    try:
+        if before_reset is not None:
+            before_reset()
+        try:
+            fcntl.ioctl(fd, USBDEVFS_RESET, 0)
+        except OSError as e:
+            raise LinkError(f"resetting {node} failed: {e}") from e
+    finally:
+        os.close(fd)
+    logger.warning("reset the USB device behind %s (%s)", device, node)
 
 
 def port_holders(device: str) -> list[tuple[int, str]]:
@@ -270,6 +341,11 @@ class Transport:
         #: Monotonic deadline of a hold this program set (SyncBoard.hold); a
         #: reconnect's hello ends the board's hold, so reconnect re-arms it.
         self.hold_until = 0.0
+        #: A hello that gets no reply resets the USB link once, here and in
+        #: every reconnect (SyncBoard.connect's ``usb_reset``).
+        self.auto_usb_reset = True
+        #: A USB reset of this connection's board was started.
+        self.usb_reset_tried = False
         #: The port came from an earlier connection in this process.
         self.handed_over = False
         previous = _live_transport(self.port) if _serial is None else None
@@ -312,16 +388,50 @@ class Transport:
     # -- session --------------------------------------------------------------
 
     def handshake(self, lease_s: float = 5.0, mode: int = 0, nonce: int | None = None,
-                  timeout: float = 10.0) -> Hello:
+                  timeout: float = 10.0, usb_reset: bool | None = None) -> Hello:
         """Starts a session: sends hello and waits for its reply, discarding
         everything older (stale replies, log lines, a dead client's output).
 
         mode 0 takes over (turns off a board another session left enabled),
         1 adopts it, 2 only observes. The hello is resent every second while
         the board is busy finishing an earlier command, up to ``timeout``.
+
+        If no reply comes, the board's USB link may be wedged (seen once:
+        the firmware ran, but nothing got through until a USB reset). With
+        ``usb_reset`` (default :attr:`auto_usb_reset`), the USB device is
+        then reset once (see :func:`reset_usb_device`) and the hello tried
+        again; the board is off afterwards unless held. A reset that is
+        refused or impossible leaves the port alone, and the ResponseTimeout
+        says why.
         """
         if nonce is None:
             nonce = secrets.randbits(48) | 1
+        if usb_reset is None:
+            usb_reset = self.auto_usb_reset
+        with self._lock:
+            try:
+                return self._hello(lease_s, mode, nonce, timeout)
+            except ResponseTimeout as e:
+                if not usb_reset or self.serial_number is None:
+                    raise
+                no_reply = e
+            logger.warning("no reply to hello within %.0f s; resetting the USB link to %s, "
+                           "which may be wedged", timeout, self.port)
+            try:
+                self._reset_usb_and_reopen()
+            except LinkError as e:
+                if self._broken is None:  # refused before the port was touched
+                    raise ResponseTimeout(f"{no_reply}; {e}") from e
+                if isinstance(e, PortBusy):
+                    raise
+                raise LinkError(f"no reply to hello within {timeout:.0f} s, and resetting "
+                                f"the USB link failed: {e}") from e
+            try:
+                return self._hello(lease_s, mode, nonce, timeout)
+            except ResponseTimeout as e:
+                raise ResponseTimeout(f"{e} (even after resetting its USB link)") from None
+
+    def _hello(self, lease_s: float, mode: int, nonce: int, timeout: float) -> Hello:
         lease_ms = round(lease_s * 1000)
         with self._lock:
             self._check_usable()
@@ -412,61 +522,48 @@ class Transport:
             thread.join(timeout=2.0)
         self._keepalive_thread = None
 
-    def reconnect(self, timeout_s: float = 5.0, force: bool = False) -> Hello:
+    def reconnect(self, timeout_s: float = 5.0, force: bool = False,
+                  usb_reset: bool = False) -> Hello:
         """Reopens a lost link (USB reset, re-enumeration under a new name)
         and resumes the session. Does nothing while the link works, unless
-        ``force``.
+        ``force``, or ``usb_reset``, which first resets the USB device (for
+        a link that has wedged: requests time out although the board runs;
+        a reset that is refused leaves the link as it was).
 
         The port is found again by USB serial number, retrying until
-        ``timeout_s``. A board that was held is still on, and carries on as
-        it was (the new hello ends the hold; one this program set is sent
-        again). Otherwise it turned itself off when the link went (Linux
-        drops DTR when it re-probes the port, and a forced reconnect closes
-        it): the returned Hello's last_off says why, and the board needs
-        initialising again.
+        ``timeout_s``. If the board then does not answer, the USB device is
+        reset once, as in :meth:`handshake` (unless :attr:`auto_usb_reset`
+        is off, or this reconnect already reset it). A failed reconnect is
+        not retried by the keepalive.
+
+        A board that was held is still on, and carries on as it was (the
+        new hello ends the hold; one this program set is sent again).
+        Otherwise it turned itself off when the link went (Linux drops DTR
+        when it re-probes the port, and a forced reconnect closes it): the
+        returned Hello's last_off says why, and the board needs initialising
+        again.
         """
         with self._lock:
             self._check_forked()
             if self._superseded or self._closed or self._close_requested:
                 raise LinkError("the connection is closed; connect() again")
-            if not force and self._broken is None:
+            if not force and not usb_reset and self._broken is None:
                 return self.session
-            if self._broken is None:
-                self._broken = LinkError(f"link to {self.port} closed for a reconnect")
             try:
-                self._serial.close()
-            except Exception:
-                pass
-            self._rx.clear()
-            deadline = time.monotonic() + timeout_s
-            while True:
-                if self._close_requested:
-                    raise LinkError("the connection was closed during a reconnect")
+                if usb_reset:
+                    self._reset_usb_and_reopen(timeout_s)
+                else:
+                    self._reopen(timeout_s)
+                logger.info("reconnected on %s", self.port)
                 try:
-                    port = (find_port(serial_number=self.serial_number)
-                            if self.serial_number else find_port())
-                    new_port = _open_exclusive(port, self._baud_rate)
-                    break
-                except (SyncBoardNotFound, LinkError) as e:
-                    if time.monotonic() >= deadline:
-                        if isinstance(e, PortBusy):
-                            raise
-                        raise LinkError(f"could not reopen the SyncBoard within "
-                                        f"{timeout_s:.1f} s: {e}") from e
-                    time.sleep(0.05)
-            if self._close_requested:
-                new_port.close()
-                raise LinkError("the connection was closed during a reconnect")
-            self._serial = new_port
-            self.port = port
-            self._finalizer.detach()
-            self._finalizer = weakref.finalize(self, _close_quietly, self._serial, self._pacer)
-            self._broken = None
-            logger.info("reconnected on %s", self.port)
-            try:
-                hello = self.handshake(self._lease_s, mode=0, nonce=self._nonce)
-            except SyncBoardError as e:
-                self._broken = LinkError(f"no session after reconnecting ({e})")
+                    hello = self.handshake(self._lease_s, mode=0, nonce=self._nonce,
+                                           usb_reset=False if usb_reset else None)
+                except SyncBoardError as e:
+                    self._broken = LinkError(f"no session after reconnecting ({e})")
+                    raise
+            except SyncBoardError:
+                if self._broken is not None:  # the keepalive leaves it to the program
+                    self._auto_reconnected = True
                 raise
             self._auto_reconnected = False
             left = self.hold_until - time.monotonic()
@@ -478,6 +575,62 @@ class Transport:
             if self._keepalive_wanted:
                 self.start_keepalive()
             return hello
+
+    def _reopen(self, timeout_s: float = 5.0) -> None:
+        """Closes the port and opens it again, found by USB serial number
+        (so under a new name if need be), retrying until ``timeout_s``."""
+        if self._broken is None:
+            self._broken = LinkError(f"link to {self.port} closed for a reconnect")
+        try:
+            self._serial.close()
+        except Exception:
+            pass
+        self._rx.clear()
+        deadline = time.monotonic() + timeout_s
+        while True:
+            if self._close_requested:
+                raise LinkError("the connection was closed during a reconnect")
+            try:
+                port = (find_port(serial_number=self.serial_number)
+                        if self.serial_number else find_port())
+                new_port = _open_exclusive(port, self._baud_rate)
+                break
+            except (SyncBoardNotFound, LinkError) as e:
+                if time.monotonic() >= deadline:
+                    if isinstance(e, PortBusy):
+                        raise
+                    raise LinkError(f"could not reopen the SyncBoard within "
+                                    f"{timeout_s:.1f} s: {e}") from e
+                time.sleep(0.05)
+        if self._close_requested:
+            new_port.close()
+            raise LinkError("the connection was closed during a reconnect")
+        self._serial = new_port
+        self.port = port
+        self._finalizer.detach()
+        self._finalizer = weakref.finalize(self, _close_quietly, self._serial, self._pacer)
+        self._broken = None
+
+    def _reset_usb_and_reopen(self, timeout_s: float = 5.0) -> None:
+        """Resets the board's USB device and reopens the port. A reset that
+        is refused (see :func:`reset_usb_device`) raises with the port and
+        the link as they were."""
+        with self._lock:
+            device = self.port
+
+            def close_port() -> None:  # first, so that the port keeps its name
+                if self._close_requested:
+                    raise LinkError("the connection was closed")
+                self.usb_reset_tried = True
+                self._broken = self._broken or LinkError(
+                    f"link to {device} closed for a USB reset")
+                try:
+                    self._serial.close()
+                except Exception:
+                    pass
+
+            reset_usb_device(device, before_reset=close_port)
+            self._reopen(timeout_s)
 
     # -- requests -------------------------------------------------------------
 

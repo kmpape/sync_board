@@ -537,3 +537,202 @@ def test_a_port_closed_under_a_request_is_a_link_error():
     transport._serial.is_open = True
     with pytest.raises(TypeError):  # a real bug still surfaces
         transport._read_some()
+
+
+# -- USB reset -------------------------------------------------------------------
+
+class PortInfo:
+    def __init__(self, device, usb_device_path, serial_number="15087930",
+                 hwid="USB VID:PID=16C0:0483 SER=15087930 LOCATION=1-4:1.0"):
+        self.device = device
+        self.usb_device_path = usb_device_path
+        self.serial_number = serial_number
+        self.hwid = hwid
+
+
+def test_usb_device_node_comes_from_sysfs(tmp_path, monkeypatch):
+    (tmp_path / "busnum").write_text("1\n")
+    (tmp_path / "devnum").write_text("70\n")
+    monkeypatch.setattr(transport_module.serial.tools.list_ports, "comports",
+                        lambda: [PortInfo("/dev/ttyACM7", str(tmp_path))])
+    assert transport_module.usb_device_node("/dev/ttyACM7") == "/dev/bus/usb/001/070"
+    assert transport_module.usb_device_node("/dev/ttyACM8") is None
+
+
+def _usb_node_at(monkeypatch, info, holders=()):
+    calls = []
+    monkeypatch.setattr(transport_module, "_port_info", lambda device: info)
+    monkeypatch.setattr(transport_module, "_usb_node", lambda port: "/dev/bus/usb/001/070")
+    monkeypatch.setattr(transport_module, "port_holders", lambda device: list(holders))
+    monkeypatch.setattr(transport_module.os, "open", lambda path, flags: calls.append(path) or 42)
+    monkeypatch.setattr(transport_module.os, "close", lambda fd: calls.append(("close", fd)))
+    monkeypatch.setattr(transport_module.fcntl, "ioctl",
+                        lambda fd, request, arg: calls.append((fd, hex(request))))
+    return calls
+
+
+def test_reset_usb_device_issues_usbdevfs_reset(monkeypatch):
+    own = (transport_module.os.getpid(), "this process")
+    calls = _usb_node_at(monkeypatch, PortInfo("/dev/ttyACM0", "/sys/x"), [own])
+    transport_module.reset_usb_device("/dev/ttyACM0",
+                                      before_reset=lambda: calls.append("before"))
+    assert calls == ["/dev/bus/usb/001/070", "before", (42, "0x5514"), ("close", 42)]
+
+    def denied(path, flags):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(transport_module.os, "open", denied)
+    with pytest.raises(LinkError, match="udev rule"):
+        transport_module.reset_usb_device("/dev/ttyACM0", before_reset=pytest.fail)
+
+
+def test_only_a_syncboard_nobody_else_has_open_is_reset(monkeypatch):
+    librecal = PortInfo("/dev/ttyACM1", "/sys/x", hwid="USB VID:PID=1209:4122 SER=0042")
+    calls = _usb_node_at(monkeypatch, librecal)
+    with pytest.raises(LinkError, match="not a SyncBoard"):
+        transport_module.reset_usb_device("/dev/ttyACM1", before_reset=pytest.fail)
+    calls += _usb_node_at(monkeypatch, PortInfo("/dev/ttyACM0", "/sys/x"),
+                          [(4242, "python other.py")])
+    with pytest.raises(PortBusy, match="PID 4242") as busy:
+        transport_module.reset_usb_device("/dev/ttyACM0", before_reset=pytest.fail)
+    assert busy.value.holders == [(4242, "python other.py")] and calls == []
+
+
+def _wedged_then_fine(monkeypatch, transport, replies_after_reset):
+    """The fake port never answers; after a 'USB reset' a new one does."""
+    events = []
+    new_port = FakeSerial(replies_after_reset)
+
+    def reset(device, before_reset=None):
+        before_reset()
+        events.append(("reset", device, transport._serial.closed))
+
+    monkeypatch.setattr(transport_module, "reset_usb_device", reset)
+    monkeypatch.setattr(transport_module, "find_port", lambda **kw: "/dev/ttyACM1")
+    monkeypatch.setattr(transport_module, "_open_exclusive",
+                        lambda *a: events.append("open") or new_port)
+    return events, new_port
+
+
+def test_a_hello_with_no_reply_resets_the_usb_link_once(monkeypatch, caplog):
+    transport = make_transport()  # never answers
+    transport.port, transport.serial_number = "/dev/ttyACM0", "15087930"
+    events, new_port = _wedged_then_fine(monkeypatch, transport, [HELLO_OK])
+    transport.HELLO_RESEND_S = 0.05
+    with caplog.at_level("WARNING", logger="syncboard"):
+        hello = transport.handshake(timeout=0.15)
+    assert events == [("reset", "/dev/ttyACM0", True), "open"]  # closed before the reset
+    assert transport.port == "/dev/ttyACM1" and transport._serial is new_port
+    assert hello.nonce == transport._nonce and new_port.commands() == ["hello"]
+    assert "may be wedged" in caplog.text
+
+
+def test_no_usb_reset_when_turned_off_or_not_a_usb_port(monkeypatch):
+    transport = make_transport()
+    transport.serial_number = "15087930"
+    monkeypatch.setattr(transport_module, "reset_usb_device",
+                        lambda device: pytest.fail("must not reset"))
+    with pytest.raises(ResponseTimeout):
+        transport.handshake(timeout=0.1, usb_reset=False)
+    transport = make_transport()  # a fake port: no serial number
+    with pytest.raises(ResponseTimeout):
+        transport.handshake(timeout=0.1)
+
+
+def test_still_no_reply_after_the_reset(monkeypatch):
+    transport = make_transport()
+    transport.serial_number = "15087930"
+    events, _ = _wedged_then_fine(monkeypatch, transport, [])
+    with pytest.raises(ResponseTimeout, match="even after resetting its USB link"):
+        transport.handshake(timeout=0.1)
+    assert [e for e in events if e != "open"][0][0] == "reset" and len(events) == 2
+
+
+def test_a_refused_usb_reset_leaves_the_port_alone(monkeypatch):
+    transport = make_transport()
+    transport.serial_number = "15087930"
+
+    def denied(device, before_reset=None):
+        raise LinkError("no permission to reset /dev/bus/usb/001/070")
+
+    monkeypatch.setattr(transport_module, "reset_usb_device", denied)
+    with pytest.raises(ResponseTimeout, match="no reply to hello .* no permission"):
+        transport.handshake(timeout=0.1)
+    assert not transport._serial.closed and transport._broken is None
+    assert not transport.usb_reset_tried
+
+
+def test_a_failed_usb_reset_says_why(monkeypatch):
+    transport = make_transport()
+    transport.serial_number = "15087930"
+
+    def failed(device, before_reset=None):
+        before_reset()
+        raise LinkError("resetting /dev/bus/usb/001/070 failed: [Errno 19] No such device")
+
+    monkeypatch.setattr(transport_module, "reset_usb_device", failed)
+    with pytest.raises(LinkError, match="resetting the USB link failed: .* No such device"):
+        transport.handshake(timeout=0.1)
+    assert transport._serial.closed and transport.usb_reset_tried
+
+
+def test_reconnect_with_a_usb_reset_resumes_the_session(monkeypatch):
+    transport = make_transport([HELLO_OK])
+    transport.serial_number = "15087930"
+    nonce = transport.handshake().nonce
+    resumed = HELLO_OK.replace("/1000/0/", "/2000/1/").replace("/0/0/0/0\n", "/1/0/0/0\n")
+    events, new_port = _wedged_then_fine(monkeypatch, transport, [resumed])
+    hello = transport.reconnect(usb_reset=True)  # the link looked healthy
+    assert events[0][0] == "reset" and hello.nonce == nonce and hello.enabled
+    assert new_port.written[0].decode().split("/")[2] == str(nonce)
+
+
+def _short_hellos(monkeypatch):
+    """reconnect's hellos give up after 0.1 s instead of 10."""
+    handshake = Transport.handshake
+    monkeypatch.setattr(Transport, "handshake",
+                        lambda self, *a, timeout=10.0, **kw: handshake(self, *a, timeout=0.1, **kw))
+
+
+def test_a_refused_usb_reset_keeps_a_working_link(monkeypatch):
+    transport = make_transport([HELLO_OK, "${tag}/ok/pong\n"])
+    transport.serial_number = "15087930"
+    transport.handshake()
+
+    def refused(device, before_reset=None):
+        raise LinkError("/dev/ttyACM0 is not a SyncBoard")
+
+    monkeypatch.setattr(transport_module, "reset_usb_device", refused)
+    with pytest.raises(LinkError, match="not a SyncBoard"):
+        transport.reconnect(usb_reset=True)
+    assert transport.request("ping") == ("pong",)
+    assert transport._auto_reconnected is False
+
+
+def test_a_reconnect_keeps_connects_usb_reset_choice(monkeypatch):
+    transport = make_transport([HELLO_OK])
+    transport.serial_number = "15087930"
+    transport.handshake()
+    transport.auto_usb_reset = False  # connect(usb_reset=False)
+    transport._broken = LinkError("link lost")
+    monkeypatch.setattr(transport_module, "reset_usb_device",
+                        lambda *a, **kw: pytest.fail("must not reset"))
+    monkeypatch.setattr(transport_module, "find_port", lambda **kw: "/dev/ttyACM0")
+    monkeypatch.setattr(transport_module, "_open_exclusive", lambda *a: FakeSerial())
+    _short_hellos(monkeypatch)
+    with pytest.raises(ResponseTimeout):
+        transport.reconnect()
+
+
+def test_the_keepalive_does_not_retry_a_failed_reconnect(monkeypatch):
+    transport = make_transport([HELLO_OK])
+    transport.serial_number = "15087930"
+    transport.handshake()
+    events, _ = _wedged_then_fine(monkeypatch, transport, [])
+    _short_hellos(monkeypatch)
+    with pytest.raises(ResponseTimeout, match="no reply to hello"):
+        transport.reconnect(usb_reset=True)
+    assert [e[0] for e in events if e != "open"] == ["reset"]  # reset once, not again
+    assert transport._keepalive_tick() is False  # left to the program
+    assert [e[0] for e in events if e != "open"] == ["reset"]
+
