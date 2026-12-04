@@ -144,7 +144,8 @@ class SyncBoardController:
         # print(response)
 
     def disable_system(self):
-        self.send_command(Command.format(Command.SYSTEM_DISABLE))
+        # IK: 4.12.2026 added 1s wait time to the below as syncboard is waiting to send two messages
+        self.send_command(Command.format(Command.SYSTEM_DISABLE), wait_time=1.5)
 
     def disable_led(
             self,
