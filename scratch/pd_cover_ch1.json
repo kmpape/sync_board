@@ -1,0 +1,98 @@
+[
+ {
+  "round": 1,
+  "state": "UNCOVERED",
+  "mode": "CURRENT",
+  "level": 0.1,
+  "amps": 0.4739408719974343,
+  "optical_mv": 71.0426730371683
+ },
+ {
+  "round": 1,
+  "state": "UNCOVERED",
+  "mode": "CURRENT",
+  "level": 0.2,
+  "amps": 0.9473762576350904,
+  "optical_mv": 142.1183651005186
+ },
+ {
+  "round": 1,
+  "state": "UNCOVERED",
+  "mode": "OPTICAL",
+  "level": 0.2,
+  "amps": 7.260172100895804,
+  "optical_mv": 1089.0983067883892
+ },
+ {
+  "round": 1,
+  "state": "COVERED",
+  "mode": "CURRENT",
+  "level": 0.1,
+  "amps": 0.4745546387636716,
+  "optical_mv": 71.05177781231725
+ },
+ {
+  "round": 1,
+  "state": "COVERED",
+  "mode": "CURRENT",
+  "level": 0.2,
+  "amps": 0.9474009095533101,
+  "optical_mv": 142.22242385043376
+ },
+ {
+  "round": 1,
+  "state": "COVERED",
+  "mode": "OPTICAL",
+  "level": 0.2,
+  "amps": -0.0010444126816692764,
+  "optical_mv": 0.004851781733975713
+ },
+ {
+  "round": 2,
+  "state": "UNCOVERED",
+  "mode": "CURRENT",
+  "level": 0.1,
+  "amps": 0.4735889683256816,
+  "optical_mv": 71.08320584611687
+ },
+ {
+  "round": 2,
+  "state": "UNCOVERED",
+  "mode": "CURRENT",
+  "level": 0.2,
+  "amps": 0.9487026124369402,
+  "optical_mv": 142.2772818229036
+ },
+ {
+  "round": 2,
+  "state": "UNCOVERED",
+  "mode": "OPTICAL",
+  "level": 0.2,
+  "amps": 7.260881476219259,
+  "optical_mv": 1088.7077022860838
+ },
+ {
+  "round": 2,
+  "state": "COVERED",
+  "mode": "CURRENT",
+  "level": 0.1,
+  "amps": 0.47402104568759496,
+  "optical_mv": 71.11227201745311
+ },
+ {
+  "round": 2,
+  "state": "COVERED",
+  "mode": "CURRENT",
+  "level": 0.2,
+  "amps": 0.9484847132657016,
+  "optical_mv": 142.03996634801751
+ },
+ {
+  "round": 2,
+  "state": "COVERED",
+  "mode": "OPTICAL",
+  "level": 0.2,
+  "amps": 0.0020173961483180847,
+  "optical_mv": -0.21687216441506507
+ }
+]
