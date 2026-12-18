@@ -252,12 +252,15 @@ void getSetup(int channel, float result[4]) {
   result[3] = cal.fullScaleA;
 }
 
-void calibrate(int channel, float maxCurrentA) {
-  if (!validChannel(channel)) return;
+const CalSweep* calibrate(int channel, float maxCurrentA) {
+  if (!validChannel(channel)) return nullptr;
 
   constexpr int kNumPoints = 40;
   static float measCurrent[kNumPoints];
   static float measPower[kNumPoints];
+  static CalSweep sweep;
+  static_assert(CalSweep::kMaxPoints == 2 * kNumPoints, "one point per reading of both phases");
+  sweep.count = 0;
 
   setFeedbackMux(channel, true);  // calibrate under current feedback
 
@@ -268,7 +271,7 @@ void calibrate(int channel, float maxCurrentA) {
     if (host::abortRequested()) {
       switchRaw(channel, false);
       setRawVolts(channel, 0.0f);
-      return;  // previous calibration kept
+      return nullptr;  // previous calibration kept
     }
     const float v = startV + (endV - startV) * i / (kNumPoints - 1);
     setRawVolts(channel, v);
@@ -309,7 +312,7 @@ void calibrate(int channel, float maxCurrentA) {
         "LED %d calibration failed: no turn-on detected below %.2f V. Is a LED connected "
         "to that channel?",
         channel, (double)endV);
-    return;
+    return nullptr;
   }
 
   // Fit the on-region and intersect with the off-baseline to place turn-on
@@ -318,6 +321,18 @@ void calibrate(int channel, float maxCurrentA) {
   for (int i = 0; i < kNumPoints; i++) {
     sweepV[i] = startV + (endV - startV) * i / (kNumPoints - 1);
   }
+
+  // Keeps the readings of the phase just measured for the caller.
+  const auto record = [&](float fromV, float toV) {
+    for (int i = 0; i < kNumPoints; i++) {
+      const int k = sweep.count++;
+      sweep.setV[k] = fromV + (toV - fromV) * i / (kNumPoints - 1);
+      sweep.currentA[k] = (measCurrent[i] - zeroCurrent) / kCurrentGainVPerA;
+      sweep.opticalMv[k] = (measPower[i] - zeroPower) * 1000.0f;
+    }
+  };
+  record(startV, endV);
+
   float slope, intercept;
   linearFit(sweepV, measCurrent, turnOnIndex, kNumPoints, slope, intercept);
   const float turnOnVCurrent = (zeroCurrent - intercept) / slope;
@@ -336,7 +351,7 @@ void calibrate(int channel, float maxCurrentA) {
     if (host::abortRequested()) {
       switchRaw(channel, false);
       setRawVolts(channel, 0.0f);
-      return;  // previous calibration kept
+      return nullptr;  // previous calibration kept
     }
     const float v = startV + (endV - startV) * i / (kNumPoints - 1);
     setRawVolts(channel, v);
@@ -347,6 +362,8 @@ void calibrate(int channel, float maxCurrentA) {
     if (measPower[i] > measPowerMax) measPowerMax = measPower[i];
     switchRaw(channel, false);
   }
+
+  record(startV, endV);
 
   // Under current feedback the readback rises above zero by as much as the
   // setpoint rises above turn-on, so a reading collapsing below half of that
@@ -387,7 +404,7 @@ void calibrate(int channel, float maxCurrentA) {
         "LED %d calibration failed: no sweep point measured between 0 and %.3f A; "
         "previous calibration kept",
         channel, (double)targetA);
-    return;
+    return nullptr;
   }
   float maxVCurrent = startV + (endV - startV) * lastGood / (kNumPoints - 1);
   float maxVPower = measPower[lastGood];
@@ -417,6 +434,12 @@ void calibrate(int channel, float maxCurrentA) {
 
   levelSet[channel - 1] = 0.0f;
   setRawVolts(channel, 0.0f);
+
+  sweep.turnOnV = turnOnVCurrent;
+  sweep.levelOneV = maxVCurrent;
+  sweep.fullScaleA = fullScaleA;
+  sweep.opticalOk = cal.validPower();
+  return &sweep;
 }
 
 }  // namespace leds

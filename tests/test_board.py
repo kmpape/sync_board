@@ -247,6 +247,25 @@ def test_led_calibrate_uses_the_microscope_config():
     assert board._t.requests[-1] == ("calibrateLed", (5, 2.0))
 
 
+def test_led_calibrate_returns_the_sweep(board):
+    board._t.replies["calibrateLed"] = tuple(
+        "0.31/0.45/0.95/1/2/0.3/0.0/0.1/0.45/0.95/120".split("/"))
+    cal = board.leds.calibrate(5, 1.0)
+    assert (cal.channel, cal.turn_on_v, cal.level_one_v, cal.full_scale_a) == (5, 0.31, 0.45, 0.95)
+    assert cal.optical_ok
+    assert cal.setpoint_v == (0.3, 0.45)
+    assert cal.current_a == (0.0, 0.95)
+    assert cal.optical_mv == (0.1, 120.0)
+
+
+def test_led_calibrate_without_a_sweep(board):
+    from syncboard import ProtocolError
+    assert board.leds.calibrate(5, 1.0) is None  # firmware before 2.4.0
+    board._t.replies["calibrateLed"] = ("0.31", "0.45", "0.95", "1", "2", "0.3", "0.0", "0.1")
+    with pytest.raises(ProtocolError, match="2 points"):
+        board.leds.calibrate(5, 1.0)
+
+
 def test_led_calibrate_refuses_an_unconfigured_channel(board):
     with pytest.raises(ConfigError):
         board.leds.calibrate(5)

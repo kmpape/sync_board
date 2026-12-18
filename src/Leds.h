@@ -49,9 +49,25 @@ float measurePhotodiode(int channel);
 //           max allowed current A}. Faults if level/calibration unset.
 void getSetup(int channel, float result[4]);
 
+// What calibrate() measured, all under current feedback: first the fine sweep
+// around turn-on, then the ramp to the max current. Readings have the
+// LED-off level subtracted. Points past an over-current trip are included.
+struct CalSweep {
+  static constexpr int kMaxPoints = 80;
+  int count;
+  float setV[kMaxPoints];       // DAC setpoint
+  float currentA[kMaxPoints];
+  float opticalMv[kMaxPoints];
+  float turnOnV;                // setpoint of level 0
+  float levelOneV;              // setpoint of level 1.0
+  float fullScaleA;             // current measured at levelOneV
+  bool opticalOk;               // the optical monitor responded
+};
+
 // Sweeps the channel to find its turn-on voltage and the voltage reaching
 // maxCurrentA, in both feedback modes, and persists the result. Blocks for
-// several seconds and flashes the LED.
-void calibrate(int channel, float maxCurrentA);
+// several seconds and flashes the LED. Returns the sweep (valid until the
+// next call), or nullptr with a fault pending if it failed.
+const CalSweep* calibrate(int channel, float maxCurrentA);
 
 }  // namespace leds

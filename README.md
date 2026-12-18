@@ -145,7 +145,7 @@ inputs 0–11 (12 = AINCOM).
 | `readAdc` | channel [, adcId 0=sync 1=LED 2=magnet] | volts |
 | `setDac` | channel, volts | — (0–3.3 V) |
 | `setSwitch` | channel, duty 0–1 | — |
-| `calibrateLed` | channel, maxCurrentA | — (blocks seconds; stores to EEPROM) |
+| `calibrateLed` | channel, maxCurrentA | level-0 setpoint V, level-1 setpoint V, full-scale A, optical OK 0/1, count, then setpoint V / current A / optical mV per sweep point (blocks seconds; stores to EEPROM; firmware before 2.4.0 returns nothing) |
 | `setLedLevel` | channel, level 0–1, feedback 0=current 1=optical | — |
 | `switchLed` | channel, on | — (refused untimed > 30 % level) |
 | `switchLedTimed` | channel, ms | — (≤ 30 min) |

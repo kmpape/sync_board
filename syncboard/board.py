@@ -117,6 +117,26 @@ class LedSetup:
 
 
 @dataclass(frozen=True)
+class LedCalibration:
+    """The sweep an LED calibration measured, under current feedback.
+
+    The points are a fine sweep around turn-on, then the ramp to the max
+    current. Readings have the LED-off level subtracted. Levels 0..1 map
+    linearly onto setpoints ``turn_on_v``..``level_one_v``; points beyond
+    that range (past an over-current trip, say) are included.
+    """
+
+    channel: int
+    turn_on_v: float              # setpoint of level 0
+    level_one_v: float            # setpoint of level 1.0
+    full_scale_a: float           # current measured at level 1.0
+    optical_ok: bool              # False: no response, optical feedback disabled
+    setpoint_v: tuple[float, ...]
+    current_a: tuple[float, ...]
+    optical_mv: tuple[float, ...]
+
+
+@dataclass(frozen=True)
 class CameraInputs:
     """Raw state of the camera interface input lines."""
 
@@ -474,7 +494,8 @@ class LedApi:
                 f"add it there or pass max_current_a explicitly")
         return led.max_current_a
 
-    def calibrate(self, channel: int, max_current_a: float | None = None) -> None:
+    def calibrate(self, channel: int,
+                  max_current_a: float | None = None) -> LedCalibration | None:
         """Sweeps the LED to map levels 0..1 onto [turn-on, max current].
 
         The max current defaults to the channel's entry in the microscope
@@ -483,11 +504,23 @@ class LedApi:
         and the optical calibration and photodiode gain are built on it.
         Run once per newly connected LED; the result is stored in EEPROM.
         Blocks for a few seconds and flashes the LED.
+
+        Returns the measured sweep, or None from firmware before 2.4.0,
+        which calibrates just the same but does not report it.
         """
         if max_current_a is None:
             max_current_a = self.max_current_a(channel)
-        self._t.request("calibrateLed", channel, float(max_current_a),
-                        timeout=self.CALIBRATE_TIMEOUT_S)
+        fields = self._t.request("calibrateLed", channel, float(max_current_a),
+                                 timeout=self.CALIBRATE_TIMEOUT_S)
+        if not fields:
+            return None
+        count = int(fields[4]) if len(fields) > 4 else 0
+        if len(fields) != 5 + 3 * count:
+            raise ProtocolError(f"calibrateLed sent {len(fields)} fields for {count} points")
+        points = [float(f) for f in fields[5:]]
+        return LedCalibration(channel, float(fields[0]), float(fields[1]), float(fields[2]),
+                              fields[3] == "1", tuple(points[0::3]), tuple(points[1::3]),
+                              tuple(points[2::3]))
 
     def set_level(self, channel: int, level: float,
                   feedback: FeedbackMode = FeedbackMode.CURRENT) -> None:

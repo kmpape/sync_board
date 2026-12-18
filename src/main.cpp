@@ -344,7 +344,20 @@ void cmdCalibrateLed() {
     fault("max current %.2f A out of range (0, 15]", (double)maxCurrent);
     return;
   }
-  leds::calibrate(ch, maxCurrent);
+  const leds::CalSweep* sweep = leds::calibrate(ch, maxCurrent);
+  if (sweep == nullptr) return;  // fault pending
+  protocol::beginOk();
+  protocol::addFloat(sweep->turnOnV);
+  protocol::addFloat(sweep->levelOneV);
+  protocol::addFloat(sweep->fullScaleA);
+  protocol::addInt(sweep->opticalOk ? 1 : 0);
+  protocol::addInt(sweep->count);
+  for (int i = 0; i < sweep->count; i++) {
+    protocol::addFloat(sweep->setV[i]);
+    protocol::addFloat(sweep->currentA[i]);
+    protocol::addFloat(sweep->opticalMv[i]);
+  }
+  protocol::endReply();
 }
 
 void cmdSetLedLevel() {
