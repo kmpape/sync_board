@@ -10,6 +10,7 @@ day-to-day functional testing use `hwtest/checkout.py` instead.
 | [led-board.md](led-board.md) | LED Control / Drive board |
 | [screener-board.md](screener-board.md) | Screener motherboard (Expansion 2) |
 | [sensor-boards.md](sensor-boards.md) | AirSensor and FieldSensor (on the screener's Con_S) |
+| [magnet-board.md](magnet-board.md) | Magnet board (on SyncBoard H2) |
 
 Some things that apply to every board:
 
