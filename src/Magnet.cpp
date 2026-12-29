@@ -131,6 +131,14 @@ void setup() {
     protocol::fault("no magnet DAC at 0x%02X; check wiring", chips::kMagDacAddr);
     return;
   }
+  // The AD5669R powers up at 0 V, which on DAC2/DAC3 commands full negative
+  // current: park both current setpoints at zero current before powering
+  // the outputs, so an enable() before calibrate()/setCurrent() drives
+  // (nearly) nothing. The power-down in ad5669Setup keeps these codes.
+  // Uncalibrated, the intercepts are the design's 1.65 V (measured zero is
+  // ~1.63 V, so that's ~+50 mA on the first board).
+  setDac(kDacNcCh, interceptNc);
+  setDac(kDacNoCh, interceptNo);
   chips::ad5669Setup(chips::kMagDacAddr, true);
   chipsReady = true;
 }

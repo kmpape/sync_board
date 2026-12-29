@@ -153,7 +153,7 @@ inputs 0–11 (12 = AINCOM).
 | `measureLed` | channel | current A, optical mV |
 | `measurePhotodiode` | channel | mV |
 | `getLedSetup` | channel | level, current A, optical mV, max A |
-| `setupMagnet` | — | — (re-run after every enable) |
+| `setupMagnet` | — | — (re-run after every enable; parks both current setpoints, DAC2/DAC3, at zero current) |
 | `enableMagnet` | on | — |
 | `selectMagnetOutput` | nc | — |
 | `calibrateMagnet` | — | — (blocks seconds; drives the coil) |

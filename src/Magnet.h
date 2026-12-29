@@ -12,7 +12,8 @@
 
 namespace magnet {
 
-// After system enable: probes the board's chips, powers up its DAC and
+// After system enable: probes the board's chips, parks both current
+// setpoints (DAC2/DAC3) at zero current, powers up its DAC and
 // claims the two GPIO control lines. Faults if a chip is missing.
 // Must be re-run after every system enable (disable invalidates it).
 void setup();
